@@ -351,37 +351,6 @@ fn keep_copy(number: u64, (lease, list): Small) {
 /// Copy-queue work still needs a fence signal ([`Host::signal_copies`]).
 static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-// Adapted from VGLALALA/vodka-rdna b6572d08, via iceboerg00/larp-amd
-// be97eb5 (GPL-3.0). Keep the extra ordering opt-in on other adapters.
-fn new_tiles_after_copies(amd: bool, setting: Option<&str>) -> bool {
-    match setting.map(str::trim) {
-        Some("0") => false,
-        Some("1") => true,
-        _ => amd,
-    }
-}
-
-#[cfg(test)]
-mod tile_copy_tests {
-    use super::new_tiles_after_copies;
-
-    #[test]
-    fn new_mappings_default_to_copy_ordering_only_on_amd() {
-        for setting in [None, Some(""), Some("unknown")] {
-            assert!(new_tiles_after_copies(true, setting));
-            assert!(!new_tiles_after_copies(false, setting));
-        }
-    }
-
-    #[test]
-    fn new_mappings_allow_explicit_copy_ordering_overrides() {
-        for amd in [false, true] {
-            assert!(!new_tiles_after_copies(amd, Some(" 0 ")));
-            assert!(new_tiles_after_copies(amd, Some(" 1 ")));
-        }
-    }
-}
-
 /// Since the last frame line: host submissions whose queue was to go behind
 /// copies of the copy queue it was not behind yet ([`Host::behind_copies`]),
 /// and of them those for which the copy queue had not reached them (a wait
@@ -2257,13 +2226,13 @@ fn prefer_discrete<T>(usable: impl IntoIterator<Item = (T, bool)>) -> Option<T> 
 
 #[test]
 fn hybrid_adapter_selection_prefers_discrete_and_preserves_dxgi_order() {
-    let amd_igpu = (0x1002, true);
-    let nvidia = (0x10de, false);
-    let radeon = (0x1002, false);
-    assert_eq!(prefer_discrete([amd_igpu, nvidia]), Some(0x10de));
-    assert_eq!(prefer_discrete([radeon, nvidia]), Some(0x1002));
-    assert_eq!(prefer_discrete([nvidia, radeon]), Some(0x10de));
-    assert_eq!(prefer_discrete([amd_igpu]), Some(0x1002));
+    let amd_igpu = (crate::vendor::AMD, true);
+    let nvidia = (crate::vendor::NVIDIA, false);
+    let radeon = (crate::vendor::AMD, false);
+    assert_eq!(prefer_discrete([amd_igpu, nvidia]), Some(crate::vendor::NVIDIA));
+    assert_eq!(prefer_discrete([radeon, nvidia]), Some(crate::vendor::AMD));
+    assert_eq!(prefer_discrete([nvidia, radeon]), Some(crate::vendor::NVIDIA));
+    assert_eq!(prefer_discrete([amd_igpu]), Some(crate::vendor::AMD));
     assert_eq!(prefer_discrete::<u32>([]), None);
 }
 
@@ -2272,7 +2241,7 @@ fn checked_device(
     vendor: u32,
     usage: HostUse,
 ) -> Result<(ID3D12Device, bool), DeviceFailure> {
-    if vendor == 0x10de {
+    if crate::vendor::Vendor::from(vendor) == crate::vendor::Vendor::Nvidia {
         // NVIDIA's interposers and profile must be ready before its device.
         static PREPARE: std::sync::Once = std::sync::Once::new();
         PREPARE.call_once(|| {
@@ -2320,7 +2289,7 @@ pub(crate) fn amd_test_device() -> windows::core::Result<ID3D12Device> {
                 result => result?,
             };
             let desc = adapter.GetDesc1()?;
-            if desc.VendorId != 0x1002
+            if crate::vendor::Vendor::from(desc.VendorId) != crate::vendor::Vendor::Amd
                 || !hardware_adapter(&desc)
                 || desc.Flags & DXGI_ADAPTER_FLAG_REMOTE.0 as u32 != 0
             {
@@ -2414,9 +2383,9 @@ fn indirect_budget_only_maps_counters_for_diagnostics() {
 
 #[test]
 fn adapter_filter_rejects_software_and_accepts_both_hardware_vendors() {
-    let mut desc = DXGI_ADAPTER_DESC1 { VendorId: 0x1002, ..Default::default() };
+    let mut desc = DXGI_ADAPTER_DESC1 { VendorId: crate::vendor::AMD, ..Default::default() };
     assert!(hardware_adapter(&desc));
-    desc.VendorId = 0x10de;
+    desc.VendorId = crate::vendor::NVIDIA;
     assert!(hardware_adapter(&desc));
     desc.Flags = DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32;
     assert!(!hardware_adapter(&desc));
@@ -2487,22 +2456,16 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         }
         let (device, selected, desc) = select_device(usage)?;
         let adapter = selected.cast::<IDXGIAdapter3>().ok();
-        let nvidia = desc.VendorId == 0x10de;
-        let amd = desc.VendorId == 0x1002;
-        let rdna2 = amd && larp_shader::emit::rdna2_device(desc.DeviceId);
-        // Set these before any worker, heap probe, or translation cache key
-        // is made (vodka-rdna 830c64b, 48f5910). The console DXGI shim
-        // always reports AMD and is not the host's adapter.
-        larp_shader::emit::set_host_nvidia(nvidia);
-        larp_shader::emit::set_host_amd(amd);
-        larp_shader::emit::set_host_rdna2(rdna2);
-        let rx_9000 = larp_shader::emit::set_host_rx_9000(desc.VendorId, desc.DeviceId);
-        if amd {
-            crate::pipeline::set_glass_safe_device(desc.DeviceId);
-        }
         let description = String::from_utf16_lossy(&desc.Description);
         let name = description.trim_end_matches('\0');
-        let shadow_od = crate::shader_replace::needs_shadow_od(desc.VendorId, on_wine(), name, || {
+        // With a 32-lane maximum, wave64 compute programs whose cross-lane
+        // operations stay inside 32-lane halves can use waves of 32.
+        let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        let wave = device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
+            .is_ok()
+            .then_some(o1.WaveLaneCountMax);
+        let policy = crate::vendor::init(desc.VendorId, desc.DeviceId, name, wave, || {
             selected.CheckInterfaceSupport(&IDXGIDevice::IID).ok().map(|v| v as u64)
         });
         tracing::info!(
@@ -2510,10 +2473,13 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             vendor = format_args!("{:#06x}", desc.VendorId),
             device = format_args!("{:#06x}", desc.DeviceId),
             vram_mib = desc.DedicatedVideoMemory >> 20,
-            rdna2,
+            rdna2 = policy.family == crate::vendor::GpuFamily::Rdna2,
             "host device: selected hardware adapter"
         );
-        if nvidia {
+        if let Some(max) = wave {
+            tracing::info!(min = o1.WaveLaneCountMin, max, "host device: wave lanes");
+        }
+        if policy.vendor == crate::vendor::Vendor::Nvidia {
             if usage.needs_streamline(crate::xefg::on()) {
                 crate::streamline::init(&device);
             }
@@ -2526,16 +2492,6 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         // same shot took 1,000-1,200 ms a frame, and 830-950 ms from the
         // moment they stopped (one run), but whether
         // the card is slower with the shaders it then keeps is not known.
-        // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
-        // cross-lane code stays in 32-lane halves translated for waves of 32
-        let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
-        if device
-            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
-            .is_ok()
-        {
-            tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host device: wave lanes");
-            larp_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
-        }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -2558,26 +2514,6 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
         let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
-        if nvidia && larp_shader::emit::host_float_bits() != 0 {
-            tracing::info!(
-                bits = larp_shader::emit::host_float_bits(),
-                "NVIDIA float forms enabled (LARP_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
-            );
-        }
-        if amd {
-            tracing::info!(
-                rdna2,
-                rx_9000,
-                bvh_fences = larp_shader::emit::bvh_fences_enabled(),
-                heap_first_lane = larp_shader::emit::heap_first_lane_enabled(),
-                coherent_views = larp_shader::emit::coherent_views_enabled(),
-                no_live_quads = larp_shader::emit::no_live_quads(),
-                kills_go_on = larp_shader::emit::kills_go_on_key().as_deref().unwrap_or("off"),
-                shader_opt = larp_shader::emit::shader_opt(),
-                classifier_uint = larp_shader::emit::classifier_uint(),
-                "host device: AMD card, its workarounds are on"
-            );
-        }
         if let Some(programs) = larp_shader::emit::kills_go_on_elsewhere() {
             tracing::warn!(
                 programs,
@@ -2593,7 +2529,9 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
         }
         tracing::info!("host device: D3D12 device made");
         // Before anything else has a static sampler (larpcity/larp #1858 + #3431).
-        crate::pipeline::samplers::prime(&device);
+        if policy.static_sampler_order_nvidia {
+            crate::pipeline::samplers::prime(&device);
+        }
         Ok(Host {
             device,
             queues: [queue, compute],
@@ -2617,7 +2555,7 @@ fn create(usage: HostUse) -> Result<Host, DeviceFailure> {
             messages,
             presenter: Mutex::new(None),
             adapter,
-            shadow_od,
+            shadow_od: policy.shadow_od,
         })
     }
 }
@@ -11018,11 +10956,7 @@ impl Host {
     }
 
     pub(crate) fn tiles_after_copies(&self) -> bool {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| {
-            let setting = std::env::var("LARP_TILES_AFTER_COPIES").ok();
-            new_tiles_after_copies(self.is_amd(), setting.as_deref())
-        })
+        crate::vendor::policy().tiles_after_copies
     }
 
     /// Tile mappings of reserved resources (`crate::sparse`, `crate::poolheap`)
@@ -17046,13 +16980,6 @@ impl Host {
             self.log_video_memory("right after that change");
         }
         Some([own.Budget, own.CurrentUsage, shared.Budget, shared.CurrentUsage])
-    }
-
-    /// Whether the host adapter is an AMD one (VendorId 0x1002): the alias
-    /// pool's tiled copies are measured on other cards so far
-    /// (larpcity/larp#5693).
-    pub(crate) fn is_amd(&self) -> bool {
-        larp_shader::emit::host_is_amd()
     }
 
     /// The host adapter's dedicated video memory in bytes (its physical

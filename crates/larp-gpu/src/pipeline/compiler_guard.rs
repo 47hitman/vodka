@@ -74,7 +74,7 @@ unsafe fn create_inner(
     _mode: &str,
 ) -> Result<ID3D12PipelineState> {
     #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
-    if native::enabled() {
+    if crate::vendor::policy().compiler_guard {
         // SAFETY: same preconditions as the direct D3D12 call below.
         return unsafe { native::guarded(desc, _blob, _mode) };
     }
@@ -85,35 +85,11 @@ unsafe fn create_inner(
 #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
 mod native {
     use std::ffi::c_void;
-    use std::sync::OnceLock;
 
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::core::{GUID, HRESULT, Interface, Type};
 
     use super::{PipelineDesc, Result};
-
-    fn policy(amd: bool, wine: bool, value: Option<&str>) -> bool {
-        amd && !wine
-            && !value.is_some_and(|v| {
-                ["0", "off", "false"]
-                    .iter()
-                    .any(|s| v.trim().eq_ignore_ascii_case(s))
-            })
-    }
-
-    pub(super) fn enabled() -> bool {
-        // Check the hardware selected by the host, never the console's
-        // synthetic adapter. Even an explicit "on" cannot opt other GPUs in.
-        let amd = larp_shader::emit::host_is_amd();
-        if !amd {
-            return false;
-        }
-        static ENABLED: OnceLock<bool> = OnceLock::new();
-        *ENABLED.get_or_init(|| {
-            let value = std::env::var("LARP_COMPILER_GUARD").ok();
-            policy(amd, crate::host::on_wine(), value.as_deref())
-        })
-    }
 
     #[repr(C)]
     #[derive(Default)]
@@ -198,7 +174,7 @@ mod native {
         use windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD;
         use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
-        use super::{Fault, finish, policy};
+        use super::{Fault, finish};
 
         #[test]
         fn compiler_guard_preserves_failed_hresult_without_a_pipeline() {
@@ -207,18 +183,6 @@ mod native {
                 // SAFETY: no output interface is required for a failure.
                 let result = unsafe { finish(hr, std::ptr::null_mut()) };
                 assert_eq!(result.unwrap_err().code(), hr);
-            }
-        }
-
-        #[test]
-        fn compiler_guard_only_on_native_amd_unless_disabled() {
-            for value in [None, Some("1"), Some(" ON "), Some("true"), Some("unknown")] {
-                assert!(policy(true, false, value));
-                assert!(!policy(false, false, value));
-                assert!(!policy(true, true, value));
-            }
-            for value in ["0", " Off ", "FALSE"] {
-                assert!(!policy(true, false, Some(value)));
             }
         }
 

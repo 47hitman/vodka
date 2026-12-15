@@ -31,7 +31,7 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -3056,73 +3056,8 @@ fn total_ram_gib() -> Option<u64> {
     memory_status().filter(|m| m.ull_total_phys > 0).map(|m| m.ull_total_phys >> 30)
 }
 
-// VGLALALA #1161, vodka-rdna #27 and v1.3.0 (#41, #47). The breakable-glass
-// prepass can hang or crash amdxc64 on RDNA 2 and 4. Offline preparation
-// and live creation must skip the same shader even with a cached blob.
-static GLASS: GlassPolicy = GlassPolicy { device: AtomicU32::new(0), asked: OnceLock::new() };
-
-#[derive(Default)]
-struct GlassPolicy {
-    device: AtomicU32,
-    asked: OnceLock<Option<bool>>,
-}
-
-/// Called for the selected AMD adapter before starting pipeline workers.
-pub(crate) fn set_glass_safe_device(device: u32) {
-    GLASS.device.store(device, Ordering::Relaxed);
-}
-
-fn glass_safe_device(device: u32) -> bool {
-    // Radeon RX display IDs from pciutils/pciids (vendor 1002). Use explicit
-    // IDs because the RX 7600M XT (0x73F0) falls among the older Navi IDs.
-    matches!(
-        device,
-        0x744C // Navi 31
-        | 0x747E // Navi 32
-        | 0x73F0 | 0x7480 | 0x7483 | 0x7499 | 0x749F // Navi 33
-    )
-}
-
-fn glass_override(value: Result<String, std::env::VarError>) -> (Option<bool>, &'static str) {
-    match value.as_deref().map(str::trim) {
-        Ok("1") => (Some(true), "1"),
-        Ok("0") => (Some(false), "0"),
-        Err(std::env::VarError::NotPresent) => (None, "absent"),
-        _ => (None, "invalid"),
-    }
-}
-
-impl GlassPolicy {
-    fn skip(
-        &self,
-        hash: &str,
-        amd: bool,
-        read: impl FnOnce() -> Result<String, std::env::VarError>,
-    ) -> bool {
-        if !amd || !hash.eq_ignore_ascii_case("cad3ecfdcdcf2a7d") {
-            return false;
-        }
-        let device = self.device.load(Ordering::Relaxed);
-        let safe = glass_safe_device(device);
-        // Report what this process actually received on the first glass decision (#1142).
-        let asked = self.asked.get_or_init(|| {
-            let (asked, setting) = glass_override(read());
-            let action = |compile| if compile { "compile" } else { "skip" };
-            tracing::info!(
-                device = format_args!("{device:#06x}"),
-                default = action(safe),
-                LARP_AMD_GLASS_PREPASS = setting,
-                effective = action(asked.unwrap_or(safe)),
-                "pipelines: AMD glass prepass policy"
-            );
-            asked
-        });
-        !asked.unwrap_or(safe)
-    }
-}
-
 pub(crate) fn left_out_on_amd(hash: &str) -> bool {
-    GLASS.skip(hash, larp_shader::emit::host_is_amd(), || std::env::var("LARP_AMD_GLASS_PREPASS"))
+    crate::vendor::policy().skip_glass(hash)
 }
 
 /// The most pipeline workers a PC's physical memory lets compile concurrently
@@ -3153,11 +3088,11 @@ fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
 
 // AMD's driver compiler can crash with more than eight jobs in flight
 // (larp #208). Keep explicit overrides and the lower memory caps.
-fn worker_limits(logical: usize, ram_gib: Option<u64>, asked: Option<usize>, amd: bool) -> (usize, usize) {
+fn worker_limits(logical: usize, ram_gib: Option<u64>, asked: Option<usize>, cap: Option<usize>) -> (usize, usize) {
     if let Some(n) = asked {
         return (n, n);
     }
-    let cap = if amd { 8 } else { usize::MAX };
+    let cap = cap.unwrap_or(usize::MAX);
     (default_workers_for(logical, ram_gib).min(cap), hold_workers_for(logical, ram_gib).min(cap))
 }
 
@@ -3191,12 +3126,12 @@ fn worker_plan(
     logical: usize,
     ram_gib: Option<u64>,
     asked: Option<usize>,
-    amd: bool,
+    cap: Option<usize>,
     avail_phys: Option<u64>,
     in_world: Option<usize>,
     recover: bool,
 ) -> WorkerPlan {
-    let limits = worker_limits(logical, ram_gib, asked, amd);
+    let limits = worker_limits(logical, ram_gib, asked, cap);
     let (steady, initial) = if asked.is_some() { limits } else { fit_to_free_ram(limits, avail_phys) };
     WorkerPlan {
         // Never let reserve threads raise the retirement threshold.
@@ -3229,7 +3164,8 @@ fn worker_count() -> WorkerPlan {
     let recover = startup_active()
         && std::env::var_os("LARP_PIPELINE_RECOVERY").is_some_and(|v| v == "1")
         && !QUEUE.lock().unwrap_or_else(|e| e.into_inner()).reserves_retired;
-    let plan = worker_plan(logical, ram_gib, asked, larp_shader::emit::host_is_amd(), avail_phys, in_world, recover);
+    let cap = crate::vendor::policy().pipeline_worker_cap;
+    let plan = worker_plan(logical, ram_gib, asked, cap, avail_phys, in_world, recover);
     tracing::info!(
         workers = plan.steady, while_held = plan.initial, logical,
         ram_gib = ?ram_gib, avail_phys_mb = ?avail_phys.map(|b| b >> 20),
@@ -3835,53 +3771,10 @@ mod tests {
 
     #[test]
     fn amd_pipeline_exceptions_are_narrow_and_overridable() {
-        assert_eq!(worker_limits(32, Some(128), None, true), (8, 8));
-        assert_eq!(worker_limits(32, Some(128), None, false), (24, 24));
-        assert_eq!(worker_limits(32, Some(16), None, true), (4, 4));
-        assert_eq!(worker_limits(32, Some(128), Some(12), true), (12, 12));
-    }
-
-    #[test]
-    fn glass_prepass_defaults_to_known_rdna3_devices() {
-        for id in [0x744C, 0x747E, 0x73F0, 0x7480, 0x7483, 0x7499, 0x749F] {
-            assert!(glass_safe_device(id), "{id:#06x}");
-        }
-        // Navi 21–24 were previously enabled. The compiler can hang during preparation.
-        for id in [0x73A5, 0x73AF, 0x73BF, 0x73DF, 0x73EF, 0x73FF, 0x7424, 0x743F] {
-            let policy = GlassPolicy::default();
-            policy.device.store(id, Ordering::Relaxed);
-            assert!(
-                policy.skip("cad3ecfdcdcf2a7d", true, || Err(std::env::VarError::NotPresent)),
-                "{id:#06x}"
-            );
-        }
-        // Unset, APU, RDNA 1, USB, Instinct, unknown, RX 9070 and RX 9060.
-        for id in [0, 0x164E, 0x731F, 0x73A4, 0x7408, 0x74A1, 0x74FF, 0x7550, 0x7590] {
-            assert!(!glass_safe_device(id), "{id:#06x}");
-        }
-    }
-
-    #[test]
-    fn glass_prepass_overrides_only_affect_the_amd_glass_shader() {
-        let glass = "CAD3ECFDCDCF2A7D";
-        for (device, default_skip) in [(0x73df, true), (0x73f0, false), (0x7550, true)] {
-            for (value, label, skip) in [
-                (Err(std::env::VarError::NotPresent), "absent", default_skip),
-                (Err(std::env::VarError::NotUnicode("bad".into())), "invalid", default_skip),
-                (Ok("".into()), "invalid", default_skip),
-                (Ok("true".into()), "invalid", default_skip),
-                (Ok(" 0 ".into()), "0", true),
-                (Ok(" 1 ".into()), "1", false),
-            ] {
-                assert_eq!(glass_override(value.clone()).1, label);
-                let policy = GlassPolicy::default();
-                policy.device.store(device, Ordering::Relaxed);
-                assert!(!policy.skip(glass, false, || panic!("non-AMD")));
-                assert!(!policy.skip("cad3ecfdcdcf2a7e", true, || panic!("unrelated shader")));
-                assert_eq!(policy.skip(glass, true, || value), skip);
-                assert_eq!(policy.skip("cad3ecfdcdcf2a7d", true, || panic!("read twice")), skip);
-            }
-        }
+        assert_eq!(worker_limits(32, Some(128), None, Some(8)), (8, 8));
+        assert_eq!(worker_limits(32, Some(128), None, None), (24, 24));
+        assert_eq!(worker_limits(32, Some(16), None, Some(8)), (4, 4));
+        assert_eq!(worker_limits(32, Some(128), Some(12), Some(8)), (12, 12));
     }
 
     const GIB: u64 = 1 << 30;
@@ -4521,7 +4414,7 @@ mod tests {
     #[test]
     fn startup_recovery_respects_overrides_and_fitted_retirement() {
         let plan = |asked, in_world, recover| {
-            worker_plan(12, Some(31), asked, false, Some(5 * GIB), in_world, recover)
+            worker_plan(12, Some(31), asked, None, Some(5 * GIB), in_world, recover)
         };
         assert_eq!(plan(None, None, false), WorkerPlan { steady: 3, initial: 3, spawn: 3 });
         assert_eq!(plan(None, None, true), WorkerPlan { steady: 3, initial: 3, spawn: 8 });
@@ -4534,7 +4427,7 @@ mod tests {
             assert!(!leaves(i, limited.steady, true));
             assert_eq!(leaves(i, limited.steady, false), i >= 2);
         }
-        let amd = worker_plan(32, Some(128), None, true, Some(6 * GIB), None, true);
+        let amd = worker_plan(32, Some(128), None, Some(8), Some(6 * GIB), None, true);
         assert_eq!(amd, WorkerPlan { steady: 4, initial: 4, spawn: 8 });
     }
 

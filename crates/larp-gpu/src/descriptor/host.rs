@@ -35,7 +35,8 @@ pub(crate) struct HostHeap {
     dynamic_base: u32,
     sampler: bool,
     /// Fixed at adapter selection, just like the shader translation policy.
-    pub(super) amd: bool,
+    pub(super) radeon_descriptor_holds: bool,
+    cbv_stride_word: bool,
     /// View heaps: the title memory the raw view at the first dynamic slot
     /// shows, its first address and its end (both 0: no view), and under
     /// the lock whether its making was tried ([`HostHeap::heap_view`]).
@@ -516,12 +517,6 @@ const PORTABLE_VIEWS: u32 = 1_000_000;
 /// or past it reads.
 const UNCAPPED_VIEWS: u32 = 1 << 21;
 
-// vkd3d can accept a larger heap even though replacement shaders still
-// require the portable layout (PR #204).
-fn probe_large_heap(wine: bool, amd: bool, uncapped: Option<&str>) -> bool {
-    !wine && (!amd || uncapped.is_some_and(|v| v.trim() == "1"))
-}
-
 /// Picks, once, the null slot at the end of every host view heap and tells
 /// the translator now (`set_view_heap_limit`) instead of when the title's
 /// heap is made: a shader keeps the limit it was translated with, and the
@@ -560,11 +555,7 @@ pub(crate) fn probe_view_limit() {
         // The replacement lighting shaders use the portable heap's fixed slots.
         // On Radeon, translating for the larger heap also crashes amdxc64
         // on RT resolves (vodka-rdna 1e96b93). Other drivers keep the probe.
-        let probe = probe_large_heap(
-            crate::host::on_wine(),
-            larp_shader::emit::host_is_amd(),
-            std::env::var("LARP_UNCAPPED_VIEWS").ok().as_deref(),
-        );
+        let probe = crate::vendor::policy().probe_large_heap;
         let views = if probe && fits(UNCAPPED_VIEWS) {
             UNCAPPED_VIEWS
         } else {
@@ -848,7 +839,8 @@ impl HostHeap {
             dynamic,
             dynamic_base,
             sampler,
-            amd: larp_shader::emit::host_is_amd(),
+            radeon_descriptor_holds: crate::vendor::policy().radeon_descriptor_holds,
+            cbv_stride_word: crate::vendor::policy().cbv_stride_word,
             heap_view: Default::default(),
             made: crate::renderopt::Made::new(count as usize),
             made_ready: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
@@ -1821,7 +1813,7 @@ impl HostHeap {
         let old_key = made.get();
         made.set(0);
         self.made_ready[index as usize].store(0, std::sync::atomic::Ordering::Release);
-        if self.amd {
+        if self.radeon_descriptor_holds {
             let was_buffer = !self.sampler && self.mirrored_buffer(index);
             let old = (old_key != 0 && old_key != REMADE_AWAY)
                 .then(|| view_at(old_key as u32, (old_key >> 32) as u32))
@@ -1966,7 +1958,7 @@ impl HostHeap {
         }
         let stride = view.and_then(view_stride);
         let kind = view.map_or(0, view_kind);
-        let stride_val = stride_word(stride, kind, matches!(view, Some(View::Constant(..))), self.amd);
+        let stride_val = stride_word(stride, kind, matches!(view, Some(View::Constant(..))), self.cbv_stride_word);
         if let Some((_, _, data)) = &self.strides
             && index < larp_shader::emit::SLOT_STRIDES_COUNT
         {
@@ -2650,7 +2642,7 @@ impl HostHeap {
         if (again || made.get() != current) && crate::texevents::freed_held(handle, view.as_ref(), for_draw) {
             return Mirrored::Resolved(view);
         }
-        if self.amd && view.is_none() && crate::slotfree::waits(handle) {
+        if self.radeon_descriptor_holds && view.is_none() && crate::slotfree::waits(handle) {
             return Mirrored::Held;
         }
         let Some(view) = view else {
@@ -2733,7 +2725,7 @@ impl HostHeap {
                 self.clear_stale(&mut made, index);
                 crate::texevents::not_shown(handle);
             } else {
-                if for_draw || (by == By::Drain && self.amd) {
+                if for_draw || (by == By::Drain && self.radeon_descriptor_holds) {
                     // A deferred view can have a stride or CBV marker even
                     // when it never got a made key or a retained resource.
                     self.note_buffer(index, None);
@@ -2795,7 +2787,7 @@ impl HostHeap {
             }
             // Clear an old stride before a texture replaces the buffer.
             // Publish a live stride only after installing the new view.
-            let publish_late = self.amd
+            let publish_late = self.radeon_descriptor_holds
                 && (matches!(view, View::Constant(..)) || view_stride(&view).is_some());
             if !publish_late {
                 self.note_buffer(index, Some((&view, by)));
@@ -5685,15 +5677,6 @@ mod tests {
         assert_eq!(s.clear_range_count(3, 4), 1);
         assert_eq!(s.take(1), Some(3));
         assert_eq!(s.take(1), None);
-    }
-
-    #[test]
-    fn portable_layout_on_wine_and_radeon() {
-        assert!(super::probe_large_heap(false, false, None));
-        assert!(!super::probe_large_heap(false, true, None));
-        assert!(super::probe_large_heap(false, true, Some("1")));
-        assert!(!super::probe_large_heap(true, false, None));
-        assert!(!super::probe_large_heap(true, true, Some("1")));
     }
 
     #[test]

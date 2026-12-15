@@ -2348,6 +2348,11 @@ mod tests {
 
     #[test]
     fn sun_tile_compute_guard_excludes_other_pipelines() {
+        assert!(!sun_tile_lean_compute_guard(&[]));
+        assert!(!sun_tile_lean_compute_guard(&[
+            guard_shader("compute", "2f03a2df10503cef"),
+            guard_shader("compute", "9991e29feaa26e3e"),
+        ]));
         let other = [guard_shader("compute", "2f03a2df10503cee")];
         assert!(!sun_tile_lean_compute_guard(&other));
         for stage in ["vertex", "pixel", "mesh"] {

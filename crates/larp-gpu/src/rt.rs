@@ -162,7 +162,7 @@ const NONE: u32 = u32::MAX;
 /// the empty top level and the counters' buffer.
 struct Ready {
     device: ID3D12Device5,
-    rt_host: RtHost,
+    rt_host: &'static crate::vendor::HostPolicy,
     decode: Pass,
     positions: Pass,
     /// The empty top level (built and run before anything could bind it),
@@ -292,7 +292,7 @@ fn make_ready() -> Option<Ready> {
     let counts_gpu = unsafe { counts.GetGPUVirtualAddress() };
     Some(Ready {
         device,
-        rt_host: RtHost { wine: crate::host::on_wine(), nvidia: larp_shader::emit::host_nvidia() },
+        rt_host: crate::vendor::policy(),
         decode,
         positions,
         empty,
@@ -773,6 +773,7 @@ static DECLARED: Mutex<Vec<(String, [u64; 3])>> = Mutex::new(Vec::new());
 fn count(hash: &str, what: usize) {
     if let Some(k) = u64::from_str_radix(hash, 16).ok().and_then(larp_shader::emit::sites::program) {
         P[k][what].fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
         return;
     }
     #[cfg(feature = "diagnostics")]
@@ -1035,25 +1036,6 @@ struct CopyPlan {
     compact: Option<u64>,
     size: u64,
     keep_query: bool,
-}
-
-/// Adapted from @lysergia25's larpcity/larp #6204 and @dekrom's #4021.
-/// On NVIDIA under vkd3d-proton, refitting a compacted structure can fault
-/// the GPU (Xid 13/109). The size answer and the copy must agree.
-#[derive(Clone, Copy)]
-struct RtHost {
-    wine: bool,
-    nvidia: bool,
-}
-
-impl RtHost {
-    fn keep_whole(self, updatable: bool) -> bool {
-        self.wine && self.nvidia && updatable
-    }
-
-    fn order_position_copies(self, copied: bool) -> bool {
-        self.wine && self.nvidia && copied
-    }
 }
 
 /// Both kinds are copied to the title, but only a GPU slot gets a post-build query.
@@ -2314,28 +2296,7 @@ fn in_structure_memory(at: u64) -> bool {
 /// for its first build (vodka-rdna 48c2cb4, SousaTrashBin 747eec1).
 /// Other adapters retain the existing empty-TLAS fallback by default.
 fn drop_unbuilt() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| drop_unbuilt_for(
-        larp_shader::emit::host_is_amd(),
-        std::env::var("LARP_DROP_UNBUILT_RT").ok().as_deref(),
-    ))
-}
-
-fn drop_unbuilt_for(amd: bool, asked: Option<&str>) -> bool {
-    match asked.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-        Some("1" | "on" | "true") => true,
-        Some("0" | "off" | "false") => false,
-        _ => amd,
-    }
-}
-
-#[test]
-fn unbuilt_rt_guard_defaults_to_radeon_only() {
-    assert!(drop_unbuilt_for(true, None));
-    assert!(!drop_unbuilt_for(false, None));
-    assert!(!drop_unbuilt_for(true, Some(" OFF ")));
-    assert!(drop_unbuilt_for(false, Some("1")));
-    assert!(!drop_unbuilt_for(false, Some("invalid")));
+    crate::vendor::policy().drop_unbuilt_rt
 }
 
 /// A dispatch of the program `hash` dropped by [`drop_unbuilt`]'s rule: said once per program.
@@ -3299,7 +3260,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     // the call begins.
     let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
     let ordered_scratches = ordered_scratch_addresses(&scratches);
-    let amd = larp_shader::emit::host_is_amd();
+    let keep_compaction = crate::vendor::policy().keep_blas_compaction;
     let mut jobs = Vec::new();
     for i in 0..count {
         let d = descs as u64 + i * 80;
@@ -3319,7 +3280,9 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
             let standing = if job.flags & PERFORM_UPDATE != 0 {
                 let m = map_read();
                 m.as_ref().and_then(|m| m.get(&dest)).and_then(|s| {
-                    let flags = resolved_build_flags(job.flags, Some(s.update_source()), job.top, job.geom_sig, amd);
+                    let flags = resolved_build_flags(
+                        job.flags, Some(s.update_source()), job.top, job.geom_sig, keep_compaction,
+                    );
                     (flags & PERFORM_UPDATE != 0).then_some(s.size)
                 })
             } else {
@@ -3515,7 +3478,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
 /// In place of the DLL's `CopyRaytracingAccelerationStructure(list, dest, source, mode)`: a
 /// copy in the compacting mode (D3D12's, 1) of a source built with `ALLOW_COMPACTION` whose
 /// compacted size is final after the producer has retired compacts to that size unless
-/// [`RtHost::keep_whole`] applies. Any other copy is a clone, counted by why.
+/// [`crate::vendor::HostPolicy::keep_whole`] applies. Any other copy is a clone, counted by why.
 /// The copy is made at its destination, in its block, when
 /// its size fits the range the title gave it ([`placed`]).
 pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
@@ -4044,19 +4007,19 @@ fn resolved_build_flags(
     existing: Option<(bool, bool, u32, u64)>,
     top: bool,
     geom_sig: u64,
-    amd: bool,
+    keep_compaction: bool,
 ) -> u32 {
     if flags & PERFORM_UPDATE == 0 {
         return flags;
     }
     if !existing.is_some_and(|s| {
-        update_compatible(s, top, flags, geom_sig) && (!amd || (s.2 ^ flags) & ALLOW_COMPACTION == 0)
+        update_compatible(s, top, flags, geom_sig) && (!keep_compaction || (s.2 ^ flags) & ALLOW_COMPACTION == 0)
     }) {
         return flags & !PERFORM_UPDATE;
     }
     // Preserve the old policy elsewhere. NVIDIA can hang (Xid 109 /
     // CardWait) on the flag or its compacted-size query during an update.
-    if amd { flags } else { flags & !ALLOW_COMPACTION }
+    if keep_compaction { flags } else { flags & !ALLOW_COMPACTION }
 }
 
 /// An update inherits eligibility for a later COMPACT copy (#66), even if
@@ -4086,9 +4049,14 @@ mod compaction_tests {
         needs_blas_slab, resolved_build_flags,
     };
 
+    fn rt_policy(wine: bool, nvidia: bool) -> crate::vendor::HostPolicy {
+        use crate::vendor::{HostPolicy, Vendor};
+        HostPolicy::defaults(if nvidia { Vendor::Nvidia } else { Vendor::Amd }, 0, "", wine, || None)
+    }
+
     #[test]
     fn only_updatable_structures_on_nvidia_wine_refuse_a_stable_compaction() {
-        use super::{RtHost, SizeSlot, Versions, copy_plan};
+        use super::{SizeSlot, Versions, copy_plan};
         let mut versions = Versions::<u64>::new();
         let source = versions.record(256);
         versions.submit(&source, false).unwrap();
@@ -4099,7 +4067,7 @@ mod compaction_tests {
             (true, false, true, false),
             (false, false, true, false),
         ] {
-            let host = RtHost { wine, nvidia };
+            let host = rt_policy(wine, nvidia);
             let keep_whole = host.keep_whole(updatable);
             let mut reported = 0;
             let slot = SizeSlot::new(3, keep_whole, || reported = 4096);
@@ -4118,7 +4086,7 @@ mod compaction_tests {
     #[test]
     fn only_nvidia_wine_orders_position_copies_before_builds() {
         for (wine, nvidia) in [(true, true), (true, false), (false, true), (false, false)] {
-            let host = super::RtHost { wine, nvidia };
+            let host = rt_policy(wine, nvidia);
             assert!(!host.order_position_copies(false));
             assert_eq!(host.order_position_copies(true), wine && nvidia);
         }
@@ -4943,7 +4911,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     // An incompatible refit can revert to a full build, so count the original
     // flags for capacity but allocate only after resolving the effective flags.
     let max_slots = jobs.iter().filter(|j| j.flags & ALLOW_COMPACTION != 0).count() as u64;
-    let amd = larp_shader::emit::host_is_amd();
+    let keep_compaction = ready.rt_host.keep_blas_compaction;
     let post = std::cell::OnceCell::new();
     let mut slots = 0u32;
     let mut recording = Recordings::default();
@@ -4986,7 +4954,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             let (source, was_compactable, old_lease) = previous.as_ref()
                 .map_or((None, false, None), |s| (Some(s.update_source()), s.compactable, s.lease.clone()));
             let geom_sig = job.geom_sig;
-            let flags = resolved_build_flags(job.flags, source, job.top, geom_sig, amd);
+            let flags = resolved_build_flags(job.flags, source, job.top, geom_sig, keep_compaction);
             let updating = flags & PERFORM_UPDATE != 0;
             if job.flags & PERFORM_UPDATE != 0 && !updating {
                 C[C_UPDATE_WITHOUT].fetch_add(1, Ordering::Relaxed);
@@ -7649,7 +7617,7 @@ mod meshlet_bounds_tests {
             for &idx in indices {
                 buf.extend_from_slice(&idx.to_le_bytes());
             }
-            while buf.len() % 4 != 0 {
+            while !buf.len().is_multiple_of(4) {
                 buf.push(0);
             }
             let ib_bytes = (buf.len() - bias) as u32;

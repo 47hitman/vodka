@@ -375,7 +375,7 @@ try {
 
     Invoke-Suite 'larp' @('--bin', 'vodka') 'rain::'
     Invoke-Suite 'larp-gpu' @('--test', 'v072_cache_compat') ''
-    foreach ($filter in @('barriers::', 'descriptor::', 'framewarp::', 'overlay::', 'pipeline::', 'list::', 'draw::')) {
+    foreach ($filter in @('barriers::', 'descriptor::', 'framewarp::', 'overlay::', 'pipeline::', 'vendor::', 'list::', 'draw::')) {
         Invoke-Suite 'larp-gpu' @('--lib') $filter
     }
     foreach ($filter in @('runtime::', 'apu::', 'dstorage::', 'placement::', 'gameinput::', 'settings::')) {
