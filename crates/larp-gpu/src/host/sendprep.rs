@@ -185,7 +185,7 @@ type TextureWrites = smallvec::SmallVec<[usize; 32]>;
 /// writes, and the bytes other copies' flights write under a refresh (a
 /// refresh followed by card copies closes them as that copy's writes).
 fn summary(
-    hosts: &[&super::HostList],
+    hosts: &[crate::list::Borrowed],
     line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>,
     textures: &mut TextureWrites,
 ) -> Summary {
@@ -336,15 +336,15 @@ impl PlanScratch {
     }
 }
 
-/// Fast zero-allocation lower-bound weight estimate for `lists` so small
+/// Fast lower-bound weight estimate for `lists` so small
 /// submissions (~85%+ of calls) skip `FastSet`, `line()` locking/cloning,
 /// and per-list `Summary` heap allocations completely.
 fn quick_weight(lists: &[This], threshold: u64) -> u64 {
     use super::Step;
     let mut total = 0u64;
     for &l in lists {
-        for h in crate::list::host_lists_of(l) {
-            let d = h.deferred();
+        for host in crate::list::host_lists_of(l) {
+            let d = host.deferred();
             total += 1 + d.copies.len() as u64;
             if total >= threshold {
                 return total;
@@ -393,16 +393,16 @@ fn plan_in(lists: &[This], threshold: u64, scratch: &mut PlanScratch) -> Plan {
             summaries: Vec::new(),
         };
     }
-    let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
-    let counts: Vec<usize> = hosts.iter().map(Vec::len).collect();
+    let hosts: Vec<_> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
+    let counts: Vec<usize> = hosts.iter().map(|parts| parts.len()).collect();
     {
         let line = super::line();
         written.extend_from_slice(&line.written);
         by_copy.extend_from_slice(&line.by_copy);
     }
     let mut textures = TextureWrites::new();
-    let sums: Vec<Summary> = lists.iter().zip(&hosts).map(|(&list, hosts)| {
-        let mut summary = summary(hosts, Some((written, by_copy)), &mut textures);
+    let sums: Vec<Summary> = lists.iter().zip(hosts).map(|(&list, hosts)| {
+        let mut summary = summary(&hosts, Some((written, by_copy)), &mut textures);
         // Keep setup syncs in the first group because they order the whole
         // submission behind earlier work on the other queue.
         summary.run |= crate::list::has_setup_sync(list);
@@ -554,6 +554,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
             // Returning false here would release both ordering locks. A
             // signal could pass us or another call could take the owed copy.
             let (taken, order) = crate::list::detach(lists);
+            crate::list::mark_sent(&taken, &order);
             drop(host.execute_late_group(taken, order, queue, [0; 2], submitted));
             return true;
         }
@@ -588,6 +589,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
         } else {
             add(UNMATCHED, 1);
         }
+        crate::list::mark_sent(&taken, &order);
         drop(host.execute_late_group(taken, order, queue, [0; 2], submitted));
         return true;
     }
@@ -613,6 +615,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) -> bool 
             }
         });
         let (taken, order) = crate::list::detach(&lists[bounds[g]..bounds[g + 1]]);
+        crate::list::mark_sent(&taken, &order);
         submitted = host.execute_late_group(taken, order, queue, [0; 2], submitted);
     }
     drop(submitted);

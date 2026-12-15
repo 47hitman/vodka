@@ -4791,8 +4791,16 @@ fn make_event_found(
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;
     }
+    let ready = hosted.ready();
+    if !ready {
+        crate::mips::VIEWS_BEFORE_COPY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if hosted.unlanded() {
+            crate::mips::UNLANDED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::mips::needed(&hosted);
+        }
+    }
     #[cfg(feature = "diagnostics")]
-    crate::nullviews::made(if hosted.ready() { 0 } else { crate::nullviews::NOT_FILLED });
+    crate::nullviews::made(if ready { 0 } else { crate::nullviews::NOT_FILLED });
     crate::residency::settle(texture);
     // SAFETY: a live texture and a slot of our heap.
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };

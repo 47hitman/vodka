@@ -9080,6 +9080,7 @@ impl Host {
         use crate::texevents::Hosted;
         // The kept textures' look at the card's memory, once a submission.
         crate::mips::submission();
+        crate::mips::land_needed();
         let ops = crate::mips::take();
         if ops.is_empty() {
             return;

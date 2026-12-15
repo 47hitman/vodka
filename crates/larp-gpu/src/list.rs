@@ -131,10 +131,6 @@ struct Recorded {
     taken: bool,
     worked: bool,
     syncs: u32,
-    // Queue planning borrows hosts across calls, possibly while a different
-    // queue detaches them. Keep those allocations alive until reset.
-    borrowed: bool,
-    pins: Vec<Arc<HostLease>>,
 }
 
 /// SAFETY: only the exclusive recorder or translator may use this projection.
@@ -224,14 +220,16 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
         .collect()
 }
 
-/// A host is allocated separately from its owner. A detach moves the Arc
-/// and leaves a pin for any outstanding queue borrows until exclusive reset.
-/// The caller must finish using the reference before reset or final release.
-fn borrowed_host<'a>(host: &Arc<HostLease>) -> &'a crate::host::HostList {
-    // SAFETY: both callers mark the recording borrowed under its mutex.
-    // take_recording pins the original allocation before relinquishing it
-    // and never moves the replacement on repeated submissions.
-    unsafe { &*Arc::as_ptr(host) }
+/// Keep a closed host alive while another queue may detach and recycle it.
+/// Only the borrower and the flight need to agree on its lifetime.
+pub(crate) struct Borrowed(Arc<HostLease>);
+
+impl std::ops::Deref for Borrowed {
+    type Target = crate::host::HostList;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 /// A recording method borrows only until its next call on this list.
@@ -247,25 +245,45 @@ fn recording_host<'a>(this: This) -> Option<&'a crate::host::HostList> {
 
 /// Queue diagnostics can overlap a detach by another queue.
 #[cfg(any(test, feature = "diagnostics"))]
-pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+pub(crate) fn host_list(this: This) -> Option<Borrowed> {
     let this = thin::for_external(this);
     if this.is_null() {
         return None;
     }
-    let mut list = locked_recording(this);
-    list.borrowed = true;
-    list.host.as_ref().map(borrowed_host)
+    locked_recording(this).host.clone().map(Borrowed)
 }
 
-/// All parts in recording order. Queue planning and synchronous execution
-/// finish using the returned references before the title can reset the list.
-pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
+/// Take a snapshot of all parts in recording order under the detach lock.
+pub(crate) fn host_lists_of(this: This) -> smallvec::SmallVec<[Borrowed; 2]> {
     if this.is_null() {
-        return Vec::new();
+        return smallvec::SmallVec::new();
     }
-    let mut list = locked_recording(this);
-    list.borrowed = true;
-    list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).map(borrowed_host).collect()
+    let list = locked_recording(this);
+    list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).cloned().map(Borrowed).collect()
+}
+
+/// The last owner of a thin recording is returning its closed back to the pool.
+pub(super) fn release_back(this: This) {
+    let (earlier, uploads, gate, host);
+    {
+        let mut list = locked_recording(this);
+        earlier = std::mem::take(&mut list.earlier);
+        uploads = std::mem::take(&mut list.uploads);
+        gate = std::mem::take(&mut list.gate);
+        // Detach left a released spare. Otherwise the host was abandoned
+        // or ran synchronously, so its recording can be released now.
+        host = if list.taken {
+            None
+        } else {
+            list.state.tables_done();
+            list.host.clone()
+        };
+    }
+    // Host release and the last lease's return to IDLE must run off-lock.
+    if let Some(host) = &host {
+        host.release();
+    }
+    drop((gate, uploads, earlier, host));
 }
 
 pub(crate) fn has_setup_sync(this: This) -> bool {
@@ -313,6 +331,16 @@ pub(crate) struct Detached {
 impl Detached {
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
+    }
+}
+
+/// Mark only the lists going to the host. Lists held behind a wait may
+/// instead be discarded without ever reaching submission.
+pub(crate) fn mark_sent(lists: &[Detached], order: &[usize]) {
+    if cfg!(debug_assertions) {
+        for &i in order {
+            lists[i].host.sent.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 }
 
@@ -438,12 +466,13 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
 /// have finished. The final Arc may go away on either side of a reset.
 struct HostLease {
     host: Option<crate::host::HostList>,
+    sent: std::sync::atomic::AtomicBool,
     ran: std::sync::atomic::AtomicBool,
 }
 
 impl HostLease {
     fn new(host: crate::host::HostList) -> Arc<Self> {
-        Arc::new(Self { host: Some(host), ran: false.into() })
+        Arc::new(Self { host: Some(host), sent: false.into(), ran: false.into() })
     }
 }
 
@@ -457,7 +486,10 @@ impl std::ops::Deref for HostLease {
 
 impl Drop for HostLease {
     fn drop(&mut self) {
-        if !*self.ran.get_mut() {
+        let ran = *self.ran.get_mut();
+        let sent = *self.sent.get_mut();
+        debug_assert!(ran || !sent, "submitted host dropped before recycle");
+        if !ran {
             return;
         }
         let Some(host) = self.host.take() else { return };
@@ -757,6 +789,14 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 }
 
 impl Recorded {
+    fn take_hosts(&mut self, fresh: Arc<HostLease>) -> Option<(Arc<HostLease>, Vec<Part>)> {
+        // A setup list may be resubmitted indefinitely without a reset. Leave
+        // its empty placeholder in place and send a fresh spare on repeats.
+        let host = if self.taken { fresh } else { self.host.replace(fresh)? };
+        self.taken = true;
+        Some((host, std::mem::take(&mut self.earlier)))
+    }
+
     fn take_payload(&mut self) -> (Vec<Vec<u8>>, crate::draw::State) {
         (std::mem::take(&mut self.uploads), std::mem::replace(&mut self.state, spare_state()))
     }
@@ -770,19 +810,10 @@ fn take_recording(this: This) -> Option<TakenRecording> {
     let mut list = locked_recording(this);
     let compute = list.host.as_ref()?.compute;
     let fresh = HostLease::new(spare_list(compute)?);
-    // A setup list may be resubmitted indefinitely without a reset. Leave
-    // its empty placeholder in place on repeats, so even a borrowed one
-    // never accumulates another pin per submission.
     let again = list.taken;
-    let host = if again { fresh } else { list.host.replace(fresh)? };
-    let earlier = std::mem::take(&mut list.earlier);
-    if !again && std::mem::take(&mut list.borrowed) {
-        list.pins.extend(earlier.iter().map(|p| p.host.clone()));
-        list.pins.push(host.clone());
-    }
+    let (host, earlier) = list.take_hosts(fresh)?;
     let first = earlier.first().map_or(&host, |part| &part.host);
     if !again {
-        list.taken = true;
         list.worked = !first.untouched();
     }
     first.mark(crate::host::Repeat {
@@ -1016,8 +1047,6 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.uploads.clear();
         list.earlier.clear();
         list.gate.clear();
-        list.pins.clear();
-        list.borrowed = false;
         list.taken = false;
         list.worked = false;
         list.syncs = 0;
@@ -3225,3 +3254,98 @@ pub(crate) fn submitted_as(this: This) -> This {
 
 #[cfg(test)]
 mod wait_tests;
+
+#[cfg(test)]
+mod lease_tests {
+    use super::*;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    pub(super) fn stub() -> Arc<HostLease> {
+        Arc::new(HostLease { host: None, sent: false.into(), ran: false.into() })
+    }
+
+    fn detached(host: Arc<HostLease>) -> Detached {
+        Detached { host, _uploads: Vec::new(), _state: None }
+    }
+
+    #[test]
+    fn release_back_empties_parts_uploads_and_gate() {
+        let mut back = boxed(0, std::ptr::null(), Made::Front);
+        let list = back.recorded.get_mut().unwrap();
+        let part = stub();
+        let weak = Arc::downgrade(&part);
+        list.earlier.push(Part { waits: Vec::new(), host: part });
+        list.uploads.push(vec![1]);
+        list.gate.push(ValueWait { address: 0, comparison: 8, reference: 0, mask: None });
+        release_back((&raw const *back).cast());
+        let list = back.recorded.get_mut().unwrap();
+        assert!(list.earlier.is_empty() && list.uploads.is_empty() && list.gate.is_empty());
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn premature_lease_drop_trips_the_guard_outside_the_recording_lock() {
+        let mut back = boxed(0, std::ptr::null(), Made::Front);
+        // Deliberately violate the flight invariant. An in-lock drop would
+        // poison the recording mutex as the assertion unwinds.
+        let flight = detached(stub());
+        mark_sent(std::slice::from_ref(&flight), &[0]);
+        let part = Part { waits: Vec::new(), host: flight.host };
+        back.recorded.get_mut().unwrap().earlier.push(part);
+        let this = (&raw const *back).cast();
+        assert!(std::panic::catch_unwind(|| release_back(this)).is_err());
+        assert!(back.recorded.try_lock().is_ok());
+    }
+
+    #[test]
+    fn a_flight_outlives_release_back_and_keeps_its_spare_untouched() {
+        let mut back = boxed(0, std::ptr::null(), Made::Front);
+        let list = back.recorded.get_mut().unwrap();
+        list.host = Some(stub());
+        let spare = stub();
+        let (host, _) = list.take_hosts(spare.clone()).unwrap();
+        let weak = Arc::downgrade(&host);
+        let flight = vec![detached(host)];
+        mark_sent(&flight, &[0]);
+        release_back((&raw const *back).cast());
+        assert_eq!(weak.strong_count(), 1);
+        let list = back.recorded.get_mut().unwrap();
+        assert!(list.taken && Arc::ptr_eq(list.host.as_ref().unwrap(), &spare));
+        assert_eq!(Arc::strong_count(&spare), 2);
+        recycle(flight, &[0]);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn owned_borrows_survive_concurrent_detach_and_recycle_only_until_drop() {
+        let mut back = boxed(0, std::ptr::null(), Made::Front);
+        let list = back.recorded.get_mut().unwrap();
+        let (part, last) = (stub(), stub());
+        let leases = [Arc::downgrade(&part), Arc::downgrade(&last)];
+        list.earlier.push(Part { waits: Vec::new(), host: part });
+        list.host = Some(last);
+        let addr = (&raw const *back) as usize;
+        let borrowed = host_lists_of(addr as This);
+        assert_eq!(borrowed.len(), 2);
+        assert!(!borrowed.spilled());
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                // Use the same swap as detach, without allocating a D3D12 spare.
+                let (host, earlier) = locked_recording(addr as This).take_hosts(stub()).unwrap();
+                let mut flight: Vec<_> = earlier.into_iter().map(|p| detached(p.host)).collect();
+                flight.push(detached(host));
+                mark_sent(&flight, &[0, 1]);
+                recycle(flight, &[0, 1]);
+            });
+        });
+        for (owner, weak) in borrowed.iter().zip(&leases) {
+            assert_eq!(weak.as_ptr(), Arc::as_ptr(&owner.0));
+            assert_eq!(weak.strong_count(), 1);
+            assert!(owner.0.ran.load(Relaxed));
+        }
+        drop(borrowed);
+        assert!(leases.iter().all(|lease| lease.upgrade().is_none()));
+        assert!(back.recorded.get_mut().unwrap().taken, "no reset was needed");
+    }
+}

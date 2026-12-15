@@ -1571,6 +1571,7 @@ impl Drop for Recording {
                 // Left in the middle.
                 super::close(inner.back as This);
             }
+            super::release_back(inner.back as This);
             let pool = usize::from(compute_for(self.kind));
             let keep = {
                 let mut backs = held(&BACKS[pool]);
@@ -4166,58 +4167,118 @@ mod upload_tests {
         assert!(super::BACKS_MOST * 2 <= 96);
     }
 
+    fn drop_and_reclaim_back(back: Box<List>) -> Box<List> {
+        let mut recording = super::Recording::new(0);
+        let addr = Box::into_raw(back) as usize;
+        recording.inner.get_mut().unwrap().back = addr;
+        drop(recording);
+        // Other tests can push to BACKS too. A hostless fixture cannot be
+        // selected by back_list, and the device test runs in isolation.
+        let mut backs = super::held(&super::BACKS[usize::from(compute_for(0))]);
+        let index = backs.iter().position(|&p| p == addr).expect("back was pooled");
+        let back = backs.swap_remove(index);
+        // SAFETY: this fixture owns the box again after removing it from BACKS.
+        unsafe { Box::from_raw(back as *mut List) }
+    }
+
+    #[test]
+    fn recording_drop_cleans_before_pooling() {
+        let mut back = closed_list();
+        let list = back.recorded.get_mut().unwrap();
+        let part = lease_tests::stub();
+        let weak = Arc::downgrade(&part);
+        list.earlier.push(Part { waits: Vec::new(), host: part });
+        list.uploads.push(vec![42]);
+        list.gate.push(ValueWait { address: 0, comparison: 8, reference: 0, mask: None });
+        let mut back = drop_and_reclaim_back(back);
+        let list = back.recorded.get_mut().unwrap();
+        assert!(list.earlier.is_empty() && list.uploads.is_empty() && list.gate.is_empty());
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an isolated D3D12 device and registered upload object"]
+    fn abandoned_back_releases_allocator_and_returns_constant_slab() {
+        let device = crate::host::host().expect("D3D12 host");
+        crate::shadow::first_upload_tests::with_object(|bytes| {
+            let address = bytes.as_ptr() as u64;
+            let shadow = crate::shadow::find(address, 4).unwrap();
+            let mut back = closed_list();
+            let host = HostLease::new(device.new_list().unwrap());
+            let slab = host.card_constants_at(&shadow, address, 4).unwrap();
+            assert!(!host.released());
+            back.recorded.get_mut().unwrap().host = Some(host);
+            let mut back = drop_and_reclaim_back(back);
+            assert!(back.recorded.get_mut().unwrap().host.as_ref().unwrap().released());
+            let next = device.new_list().unwrap();
+            assert_eq!(next.card_constants_at(&shadow, address, 4).unwrap(), slab);
+            next.close();
+            next.release();
+        });
+    }
+
     #[test]
     fn concurrent_thin_handoff_detach_and_tables_done_share_one_recording() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let mut back = closed_list();
-        let data = back.recorded.get_mut().unwrap();
-        data.uploads.push(vec![42]);
-        data.state.set_quad_mask(0x1234);
         let addr = (&raw mut *back) as usize;
         let mut front = closed_list();
         front.object = Object::new(&THIN_FUNCTIONS);
-        let recording = Arc::new(super::Recording::new(0));
-        // Publish a completed, fixture-owned back without putting it in
-        // the worker pool. Both lists live until all submitters have joined.
-        recording.back_ptr.store(addr, Ordering::Release);
-        recording.done.store(true, Ordering::Release);
-        front.thin.get_mut().unwrap().recording = Some(recording);
         let title = (&raw mut *front) as usize;
         let barrier = std::sync::Barrier::new(4);
         let transfers = AtomicUsize::new(0);
-        std::thread::scope(|scope| {
-            for worker in 0..4 {
-                let barrier = &barrier;
-                let transfers = &transfers;
-                scope.spawn(move || {
-                    barrier.wait();
-                    for _ in 0..64 {
-                        let lists = super::submitted(&[title as This, title as This]);
-                        assert_eq!(lists, [addr as This; 2]);
-                        assert_eq!(super::submitted_as(title as This), addr as This);
-                        if worker < 2 {
-                            tables_done(&lists);
-                            continue;
-                        }
-                        if worker == 2 {
-                            assert!(detach(&lists).0.is_empty());
-                        } else {
-                            assert!(detach_parts(&lists).is_empty());
-                        }
-                        // A hostless fixture cannot swap a D3D12 list. Exercise
-                        // the same payload transfer under the production guard.
-                        let (uploads, _state) = locked_recording(lists[0]).take_payload();
-                        if !uploads.is_empty() {
-                            assert_eq!(uploads, [vec![42]]);
-                            transfers.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                });
+        // Reset only between submissions. The fixture owns the back across
+        // generations and simulates a completed translation of each RESET.
+        for generation in 0..16 {
+            assert_eq!(super::list_reset(title as This, title as This, std::ptr::null()), S_OK);
+            {
+                let mut data = locked_recording(addr as This);
+                data.uploads.push(vec![generation]);
+                data.state.set_quad_mask(0x1234);
             }
-        });
-        assert!(front.thin.get_mut().unwrap().submitted);
-        assert_eq!(transfers.load(Ordering::Relaxed), 1);
+            {
+                let mut front = super::locked_front(title as This);
+                front.words.clear();
+                front.closed = true;
+                let recording = front.recording.as_ref().unwrap();
+                recording.back_ptr.store(addr, Ordering::Release);
+                recording.done.store(true, Ordering::Release);
+            }
+            std::thread::scope(|scope| {
+                for worker in 0..4 {
+                    let barrier = &barrier;
+                    let transfers = &transfers;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        for _ in 0..4 {
+                            let lists = super::submitted(&[title as This, title as This]);
+                            assert_eq!(lists, [addr as This; 2]);
+                            assert_eq!(super::submitted_as(title as This), addr as This);
+                            if worker < 2 {
+                                tables_done(&lists);
+                                continue;
+                            }
+                            if worker == 2 {
+                                assert!(detach(&lists).0.is_empty());
+                            } else {
+                                assert!(detach_parts(&lists).is_empty());
+                            }
+                            // A hostless fixture cannot swap a D3D12 list. Exercise
+                            // the same payload transfer under the production guard.
+                            let (uploads, _state) = locked_recording(lists[0]).take_payload();
+                            if !uploads.is_empty() {
+                                assert_eq!(uploads, [vec![generation]]);
+                                transfers.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    });
+                }
+            });
+            assert!(super::locked_front(title as This).submitted);
+            assert_eq!(transfers.load(Ordering::Relaxed), generation as usize + 1);
+        }
     }
 
     #[test]
