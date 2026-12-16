@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.7.7 - Shareable profiles, Photo Mode PNGs and GPU-specific shader caching
+
+**Upgrade from v0.7.6.** Keep the cache and allow one shader translation pass, pipeline preparation and a startup manifest refresh. VSH5 translations use new keys. Compatible driver PSO blobs remain reusable. With matching verified GPU profiles, future releases can keep unchanged shader outputs warm. Water replacements, pixel discard cleanup and Radeon translation changes can require new pipelines.
+
+### Launcher, controls and captures
+- Create, rename, switch, import and export settings profiles. Preserve local paths and DLC choices across profiles. Add profile strings in 13 locales (@kenmadev [#521](https://github.com/skuza-oss/vodka/pull/521)). Clarify preparation, texture bias, decoration, streaming and VRAM guidance.
+- Log driver versions per adapter, query live Windows GPU scheduling status (@PowerGame2002 [#3192](https://github.com/skuza-oss/vodka/pull/3192)) and retry a reset update connection once before reading the body (@HombaGay420 [#2283](https://github.com/skuza-oss/vodka/pull/2283)).
+- Tune sensitivity and response curves for each stick (@60un [#2812](https://github.com/skuza-oss/vodka/pull/2812)), respect Windows button swapping (@Kal0s-design [#1994](https://github.com/skuza-oss/vodka/pull/1994)) and correct XMA quantization extension bounds and accumulation (@blurzzd [#1020](https://github.com/skuza-oss/vodka/pull/1020)).
+- Save full-resolution SDR PNGs from Photo Mode, including HDR10 conversion (@itzdaimy [#1756](https://github.com/skuza-oss/vodka/pull/1756)). Correct non-16:9 phone photo and thumbnail pitch (Aintor, [RDNA #118](https://github.com/VGLALALA/vodka-rdna/pull/118)).
+
+### Translation, lighting and preparation
+- Unify host and translator policy and effective settings for preparation and Play. Add checked per-profile output digests adapted from ka1qux / Clancy. Skip nested output during discovery (@fantastic-candy [#3028](https://github.com/skuza-oss/vodka/pull/3028)), distinguish cache activity in the startup banner and journal interrupted offline and startup PSO work (issue [#3182](https://github.com/skuza-oss/vodka/issues/3182)).
+- Share water transmission code across the full grid and local-light tiles (@Elijah-J [#2585](https://github.com/skuza-oss/vodka/pull/2585)). Deduplicate pixel discards with identical conditions (@cesar51 [#2512](https://github.com/skuza-oss/vodka/pull/2512)). Retry over-budget root signatures one stage at a time where possible (@HombaGay420 [#2810](https://github.com/skuza-oss/vodka/pull/2810)). Extend coverage for the existing sun-tile guard (@ripsnortntear [#2571](https://github.com/skuza-oss/vodka/pull/2571)).
+- Mask Wave32 pixel lane IDs on wider waves (popgirl993 via @LiquidChrist [#2573](https://github.com/skuza-oss/vodka/pull/2573)). Narrow the tinted-glass exception (@LiquidChrist [#1928](https://github.com/skuza-oss/vodka/pull/1928), EdouardSence [RDNA #87](https://github.com/VGLALALA/vodka-rdna/pull/87)). Skip empty joins by default on native AMD (Aintor / cool_fox, [RDNA #164](https://github.com/VGLALALA/vodka-rdna/pull/164)). Keep loop-exit and first-lane experiments opt-in (Aintor's [RDNA #159](https://github.com/VGLALALA/vodka-rdna/pull/159) proposal and cool_fox).
+- Keep native rendering within stock host buffer budgets (@hodenbaer [#2451](https://github.com/skuza-oss/vodka/pull/2451)). Make lighting and Phase 11 splitting opt-in as a reflection mitigation (@HombaGay420 [#2751](https://github.com/skuza-oss/vodka/pull/2751), reports [#2696](https://github.com/skuza-oss/vodka/issues/2696) and [#2862](https://github.com/skuza-oss/vodka/issues/2862)). Add an optional fixed instance-list guard (@sanleesam [#3217](https://github.com/skuza-oss/vodka/pull/3217), report [#2700](https://github.com/skuza-oss/vodka/issues/2700)).
+
+### GPU memory, pacing and stability
+- Compact eligible prebuilt BLAS on native NVIDIA by default (ka1qux / Clancy). Track RT memory and use dedicated 4 MiB RT slabs. Release stale RT tables and streamline geometry retirement (@fantastic-candy [#2892](https://github.com/skuza-oss/vodka/pull/2892), [#2844](https://github.com/skuza-oss/vodka/pull/2844)). Retire late alias views (@hodenbaer [#1532](https://github.com/skuza-oss/vodka/pull/1532)).
+- Keep owned resources alive through delayed barriers and release recordings outside locks. Saturate subresource ends and validate cube ranges (mynzjerko and MrEikka / jaxe via ByBogdy). Reclaim descriptor snapshots and staging slots (@fantastic-candy [#2886](https://github.com/skuza-oss/vodka/pull/2886), [#2855](https://github.com/skuza-oss/vodka/pull/2855)).
+- Use absolute frame-cap deadlines, fence frame-generation inputs, defer retirement after disabling FG (@fantastic-candy [#2918](https://github.com/skuza-oss/vodka/pull/2918)), recover XeSS, XeFG and Reflex state, and fence Frame Warp timing. Guard Neural Rendering sessions, GPU headroom and direct mode (report [#3123](https://github.com/skuza-oss/vodka/issues/3123)).
+- Collect device-removal details without blocking a failed signal path (@HombaGay420 [#2752](https://github.com/skuza-oss/vodka/pull/2752)). Harden heap-corruption logging, spatial audio fallback and controller diagnostics.
+
+### CPU, textures and storage
+- Spread aligned texture reads across workers (ending3729 [RDNA #99](https://github.com/VGLALALA/vodka-rdna/pull/99)). Drain pending uploads in order (report [#2612](https://github.com/skuza-oss/vodka/issues/2612)), rotate texture checks and honor secondary sampler bias (@ilovetoscam [#1099](https://github.com/skuza-oss/vodka/pull/1099)). Reduce heap-range lock contention and cache per-list descriptor lookups.
+- Account for uploads during preparation, streamline fixed-size command recording and batch adjacent DirectStorage writes (@fantastic-candy [#3009](https://github.com/skuza-oss/vodka/pull/3009), [#2737](https://github.com/skuza-oss/vodka/pull/2737), [#2826](https://github.com/skuza-oss/vodka/pull/2826)). Group scans, evict decoded data outside locks, retry allocation and retain scratch across bursts. Skip empty XMem clears.
+- Trim idle bind and indirect buffers, reserve room on constrained cards and add optional copy slab bins (@likecrank-dotcom [#2008](https://github.com/skuza-oss/vodka/pull/2008)), CBV scratch reuse (@hodenbaer [#2469](https://github.com/skuza-oss/vodka/pull/2469)) and asynchronous command-list close.
+
+Thanks to VGLALALA (@ddxsuperman) for maintaining [vodka-rdna](https://github.com/VGLALALA/vodka-rdna) and sharing the texture, capture and shader work above.
+
 ## 0.7.6 - Driving texture streaming & freeze fix, promoted-cache hardening, SMT/hybrid audio hardening, Auto Perf Alerts & stability fixes
 
 **Upgrading from v0.7.2, v0.7.3, v0.7.4, or v0.7.5?** Keep your existing shader cache. v0.7.6 preserves **100% of existing CPU VSH5 shader translations and cached PSO blobs** with **zero full shader rebuild**.
