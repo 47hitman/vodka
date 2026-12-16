@@ -481,6 +481,13 @@ impl Drop for FrameSet {
     fn drop(&mut self) {
         let inner = std::mem::take(self.inner.get_mut().unwrap_or_else(|e| e.into_inner()));
         SETS[0].fetch_sub(1, Relaxed);
+        // No list can name an empty set. Account for it as usual without
+        // queuing one empty record per exited thread behind a live list.
+        if inner.slots.is_empty() {
+            count(N::EndedSets);
+            drop(Ended::Set(inner));
+            return;
+        }
         if let Some(heap) = heap() {
             for &slot in &inner.slots {
                 heap.owner[slot as usize].store(0, Release);
@@ -2245,15 +2252,7 @@ static MINES: Mutex<Vec<Arc<Mutex<Mine>>>> = Mutex::new(Vec::new());
 
 thread_local! {
     static MINE: Arc<Mutex<Mine>> = {
-        let mine = Arc::new(Mutex::new(Mine {
-            slots: Vec::new(),
-            set: FrameSet::new(),
-            framed_in: 0,
-            fallback: Map::default(),
-            made: 0,
-            heap: Vec::new(),
-            heap_told: u64::MAX,
-        }));
+        let mine = Arc::new(Mutex::new(Mine::new()));
         MINES.lock().unwrap_or_else(|e| e.into_inner()).push(mine.clone());
         mine
     };
@@ -2266,6 +2265,22 @@ fn with_mine<R>(f: impl FnOnce(&mut Mine) -> R) -> R {
 }
 
 impl Mine {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            set: FrameSet::new(),
+            framed_in: 0,
+            fallback: Map::default(),
+            made: 0,
+            heap: Vec::new(),
+            heap_told: u64::MAX,
+        }
+    }
+
+    fn idle(&self, frame: u64) -> bool {
+        frame >= self.framed_in + 4 * SWEEP_FRAMES
+    }
+
     /// Before a view of per-frame memory is made or looked for: another set
     /// at a new frame, and the graphics heap's runs as told.
     fn begin(&mut self) {
@@ -2613,11 +2628,52 @@ pub(crate) fn sweep() {
     if !sweep.visits(0) {
         return;
     }
-    // Threads that make views of per-frame memory no more: their sets end.
-    let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    sweep_mines(&MINES, frame, |slots| {
+        if let Some(heap) = heap() {
+            heap.free
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .append(slots);
+        }
+    });
+}
+
+fn sweep_mines(
+    registry: &Mutex<Vec<Arc<Mutex<Mine>>>>,
+    frame: u64,
+    mut recycle: impl FnMut(&mut Vec<u32>),
+) {
+    let (mines, exited) = {
+        let mut all = registry.lock().unwrap_or_else(|e| e.into_inner());
+        // The thread and any earlier sweep each hold an Arc. Only the
+        // registry can still see a unique entry. Keep the usual grace
+        // period for a set that published views before the thread exited.
+        let exited: Vec<_> = all
+            .extract_if(.., |m| {
+                // Skip the exclusive ownership check for active threads.
+                if Arc::strong_count(m) != 1 {
+                    return false;
+                }
+                let Some(m) = Arc::get_mut(m) else {
+                    return false;
+                };
+                let mine = m.get_mut().unwrap_or_else(|e| e.into_inner());
+                mine.made == 0 || mine.idle(frame)
+            })
+            .collect();
+        (all.clone(), exited)
+    };
+    // Only unused slots go straight back. Drop the set outside the registry
+    // lock so its published slots still retire in list order via FrameSet.
+    for mine in exited {
+        let mut mine = mine.lock().unwrap_or_else(|e| e.into_inner());
+        if !mine.slots.is_empty() {
+            recycle(&mut mine.slots);
+        }
+    }
     for mine in mines {
         let Ok(mut mine) = mine.try_lock() else { continue };
-        if frame >= mine.framed_in + 4 * SWEEP_FRAMES {
+        if mine.idle(frame) {
             mine.next_set(frame);
         }
     }
@@ -3048,6 +3104,72 @@ mod tests {
     }
 
     #[test]
+    fn exited_threads_return_unused_slots_once_outside_the_registry_lock() {
+        let registry = Mutex::new(Vec::new());
+        let mut free = Vec::new();
+        let earlier_sweep = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    thread_local! {
+                        static OWNER: Arc<Mutex<Mine>> = Arc::new(Mutex::new(Mine::new()));
+                    }
+                    OWNER.with(|mine| {
+                        registry.lock().unwrap().push(mine.clone());
+                        mine.lock().unwrap().slots.extend(0..BLOCK);
+                    });
+                    sweep_mines(&registry, 100, |_| panic!("thread still owns its slots"));
+                    registry.lock().unwrap().clone()
+                })
+                .join()
+                .unwrap()
+        });
+        sweep_mines(&registry, 104, |_| {
+            panic!("another sweep still holds the entry")
+        });
+        let weak = Arc::downgrade(&earlier_sweep[0]);
+        drop(earlier_sweep);
+        sweep_mines(&registry, 106, |_| panic!("entry can still be upgraded"));
+        assert!(weak.upgrade().is_some());
+        drop(weak);
+        let mut live = Live::default();
+        live.begin();
+        sweep_mines(&registry, 108, |slots| {
+            assert!(registry.try_lock().unwrap().is_empty());
+            free.append(slots);
+        });
+        sweep_mines(&registry, 112, |_| panic!("slots returned twice"));
+        assert_eq!(free, (0..BLOCK).collect::<Vec<_>>());
+        let waiting = ORDER
+            .lock()
+            .unwrap()
+            .ended
+            .iter()
+            .any(|(_, ended)| matches!(ended, Ended::Set(inner) if inner.slots.is_empty()));
+        assert!(!waiting);
+        live.end();
+    }
+
+    #[test]
+    fn exited_thread_keeps_the_frame_set_until_idle() {
+        let mut mine = Mine::new();
+        mine.framed_in = 10;
+        mine.made = 1;
+        mine.slots.push(5);
+        let serial = mine.set.serial;
+        let registry = Mutex::new(vec![Arc::new(Mutex::new(mine))]);
+        let idle = 10 + 4 * SWEEP_FRAMES;
+        sweep_mines(&registry, idle - 1, |_| panic!("set still recent"));
+        assert_eq!(
+            registry.lock().unwrap()[0].lock().unwrap().set.serial,
+            serial
+        );
+        let mut free = Vec::new();
+        sweep_mines(&registry, idle, |slots| free.append(slots));
+        assert_eq!(free, [5]);
+        assert!(registry.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn striped_sweep_visits_each_page_shard_and_thread_set_once_per_cycle() {
         let swept = AtomicU64::new(0);
         for cycle in 0..3 {
@@ -3460,10 +3582,9 @@ mod tests {
         e.key.store(key_val, Release);
     }
 
-    #[test]
-    fn forget_retires_a_changed_view_outside_views_lock_after_last_live_list() {
-        // Production table, range index, and list order are process globals.
-        const CHILD: &str = "TEST_LARP_FORGET_CHANGED_VIEW";
+    // Production table, range index, staging heap and list order are process globals.
+    fn run_isolated(test: &str) -> bool {
+        const CHILD: &str = "TEST_LARP_STAGE_ISOLATED";
         if std::env::var_os(CHILD).is_none() {
             use std::io::Read;
             use std::process::{Command, Stdio};
@@ -3478,10 +3599,7 @@ mod tests {
             }
 
             let mut child = Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "descriptor::stage::tests::forget_retires_a_changed_view_outside_views_lock_after_last_live_list",
-                ])
+                .args(["--exact", test])
                 .env(CHILD, "1")
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -3524,9 +3642,55 @@ mod tests {
                     "waiting on isolated GPU test subprocess failed: {err}\nstdout:\n{stdout}\nstderr:\n{stderr}"
                 ),
             }
+            return true;
+        }
+        false
+    }
+
+    #[test]
+    fn exited_thread_returns_rollback_before_published_slot_retires() {
+        if run_isolated("descriptor::stage::tests::exited_thread_returns_rollback_before_published_slot_retires") {
             return;
         }
+        assert!(heap().is_none());
+        let registry = Mutex::new(Vec::new());
+        let mut live = Live::default();
+        live.begin();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut mine = Mine::new();
+                mine.slots.extend([3, 4, 5]);
+                let failed = Err::<Option<u32>, _>(crate::shadow::UploadUnavailable);
+                let slot = mine.slots.pop().unwrap();
+                let result = staged_upload(slot, failed, |s| mine.slots.push(s));
+                assert!(matches!(result, Err(Got::Unavailable)));
+                // Model the slot transfer in FrameSet::add without a D3D device.
+                let published = mine.slots.remove(0);
+                mine.set.inner.lock().unwrap().slots.push(published);
+                mine.made = 1;
+                registry.lock().unwrap().push(Arc::new(Mutex::new(mine)));
+            });
+        });
+        let mut free = Vec::new();
+        sweep_mines(&registry, 4 * SWEEP_FRAMES, |slots| free.append(slots));
+        sweep_mines(&registry, 5 * SWEEP_FRAMES, |_| panic!("slots returned twice"));
+        assert_eq!(free, [4, 5]);
+        {
+            let order = ORDER.lock().unwrap();
+            assert_eq!(order.ended.len(), 1);
+            assert!(matches!(&order.ended[0].1, Ended::Set(inner) if inner.slots == [3]));
+        }
+        assert_eq!(SETS[3].load(Relaxed), 0);
+        live.end();
+        assert!(ORDER.lock().unwrap().ended.is_empty());
+        assert_eq!(SETS[3].load(Relaxed), 1);
+    }
 
+    #[test]
+    fn forget_retires_a_changed_view_outside_views_lock_after_last_live_list() {
+        if run_isolated("descriptor::stage::tests::forget_retires_a_changed_view_outside_views_lock_after_last_live_list") {
+            return;
+        }
         let token = Box::new(1u8);
         let resource = std::ptr::from_ref(token.as_ref()) as usize;
         let [idx, generation] = super::super::VIEWS.lock().unwrap().entry(View::Shader(resource, None));
