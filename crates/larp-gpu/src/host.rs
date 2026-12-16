@@ -2410,6 +2410,64 @@ pub(crate) fn amd_test_device() -> windows::core::Result<ID3D12Device> {
 }
 
 #[test]
+fn indirect_budget_rejects_removed_fences_before_landing() {
+    let line = [Some((0, 2)), None, Some((1, 5)), Some((0, 2))];
+    assert_eq!(landable(&line, [1, 5]), Some(0));
+    assert_eq!(landable(&line, [2, 4]), Some(2));
+    assert_eq!(landable(&line, [2, 5]), Some(4));
+    assert_eq!(landable(&line, [u64::MAX, 5]), None);
+    assert_eq!(landable(&line, [2, u64::MAX]), None);
+}
+
+#[cfg(test)]
+mod indirect_budget_tests {
+    use super::CardBudget;
+    use std::cell::RefCell;
+
+    struct Tracked<'a>(&'a RefCell<Vec<&'static str>>, &'static str);
+    impl Drop for Tracked<'_> {
+        fn drop(&mut self) {
+            self.0.borrow_mut().push(self.1);
+        }
+    }
+
+    #[test]
+    fn last_list_borrower_drops_resource_before_placement() {
+        let drops = RefCell::new(Vec::new());
+        let budget = CardBudget::allocate(
+            Some(Tracked(&drops, "space")),
+            |_| Some(Tracked(&drops, "resource")),
+            || panic!("charged twice"),
+        )
+        .unwrap();
+        let list = std::rc::Rc::new(budget);
+        let borrower = list.clone();
+        drop(list);
+        assert!(drops.borrow().is_empty());
+        drop(borrower);
+        assert_eq!(*drops.borrow(), ["resource", "space"]);
+    }
+
+    #[test]
+    fn failed_placement_returns_charge_before_committed_fallback() {
+        let drops = RefCell::new(Vec::new());
+        let budget = CardBudget::allocate(
+            Some(Tracked(&drops, "space")),
+            |_| None,
+            || {
+                assert_eq!(*drops.borrow(), ["space"]);
+                Some(Tracked(&drops, "committed"))
+            },
+        )
+        .unwrap();
+        assert!(budget._space.is_none());
+        drop(budget);
+        assert_eq!(*drops.borrow(), ["space", "committed"]);
+        assert!(CardBudget::<(), ()>::allocate(None, |_| unreachable!(), || None).is_none());
+    }
+}
+
+#[test]
 #[ignore = "requires a D3D12 device with WriteBufferImmediate"]
 fn indirect_budget_only_maps_counters_for_diagnostics() {
     let device = host().expect("D3D12 host");
@@ -2425,7 +2483,10 @@ fn indirect_budget_only_maps_counters_for_diagnostics() {
     };
     let address = list.budget_with_notes(false).expect("GPU budget");
     assert_ne!(address, 0);
-    assert!(matches!(list.card_budget.get(), Some(Some(_))));
+    assert!(list.card_budget.get().unwrap().as_ref().unwrap()._space.is_some());
+    let other = device.new_list().expect("second live list");
+    assert_ne!(other.budget_with_notes(false).unwrap(), address);
+    other.close();
     assert_eq!(list.budget_with_notes(false), Some(address));
     assert!(list.deferred().budget_zeroed);
     assert!(list.budget.get().is_none());
@@ -2758,6 +2819,28 @@ fn mark_fields(dirty: &std::sync::atomic::AtomicU16, bits: u16) {
     }
 }
 
+/// Only the list owns this buffer. Drop the resource before returning its
+/// placement to the heap. Never hand out a detached resource reference.
+struct CardBudget<R = ID3D12Resource, S = crate::heaps::Tiles> {
+    resource: R,
+    _space: Option<S>,
+}
+
+impl<R, S> CardBudget<R, S> {
+    fn allocate(space: Option<S>, place: impl FnOnce(&S) -> Option<R>, commit: impl FnOnce() -> Option<R>) -> Option<Self> {
+        if let Some(space) = space {
+            if let Some(resource) = place(&space) {
+                return Some(Self { resource, _space: Some(space) });
+            }
+            // Return the range and its Bind charge before trying a committed buffer.
+            drop(space);
+        }
+        Some(Self { resource: commit()?, _space: None })
+    }
+}
+
+static BUDGET_FALLBACKS: AtomicU64 = AtomicU64::new(0);
+
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
@@ -2833,7 +2916,7 @@ pub(crate) struct HostList {
     /// The same words in the card's own memory ([`card_budget`]), which the
     /// clamp uses instead when there is one: zeroed in the list before its
     /// first clamp, its notes copied to `budget` only for diagnostics.
-    card_budget: OnceLock<Option<ID3D12Resource>>,
+    card_budget: OnceLock<Option<CardBudget>>,
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
@@ -5932,8 +6015,12 @@ fn inflight_tickets_landed(plans: &[&CardPlan]) {
 /// first flight it has not run. A later flight never lands before an
 /// earlier one, whichever queue each ran on, and what follows a flight (its
 /// bottom-of-pipe writes, signals) never before the flight.
-fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> usize {
-    line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len())
+/// A removed device reports MAX, which proves no flight is safe to recycle.
+fn landable(line: &[Option<(usize, u64)>], completed: [u64; 2]) -> Option<usize> {
+    if completed.contains(&u64::MAX) {
+        return None;
+    }
+    Some(line.iter().position(|f| f.is_some_and(|(q, f)| f > completed[q])).unwrap_or(line.len()))
 }
 
 /// For one plan of copies in the card's memory, with [`late`]: `flags`
@@ -8035,7 +8122,10 @@ fn relay_worker() {
                     .collect();
                 // SAFETY: plain queries.
                 let completed = host.fences.each_ref().map(|f| unsafe { f.GetCompletedValue() });
-                let n = landable(&fences, completed);
+                let Some(n) = landable(&fences, completed) else {
+                    drop(line);
+                    fail(format_args!("device removed while checking relay fences ({completed:?})"));
+                };
                 if n == 0 {
                     // The first thing is a flight the card has not run.
                     break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
@@ -9486,21 +9576,35 @@ impl Host {
     /// queue goes behind them ([`Host::copies_behind_tiles`]).
     fn pieces_send(&self, batch: &mut CopyBatch) {
         let _zone = larp_tracy::zone!("pieces_send");
-        let copies = crate::pieces::take();
-        if copies.is_empty() {
-            return;
+        thread_local! {
+            static COPIES: std::cell::Cell<Vec<CopyUp>> = const { std::cell::Cell::new(Vec::new()) };
+            static HOLDS: std::cell::Cell<Vec<std::sync::Arc<crate::sparse::Span>>> = const { std::cell::Cell::new(Vec::new()) };
         }
-        crate::sparse::send(self);
-        batch.record(self, &copies, true);
-        crate::pieces::sent(&copies);
-        // Until this submission has finished (it is counted started), whose
-        // queue runs behind the copies: the upload memory, and the buffer
-        // written (a piece's own buffer is let go when its piece's release
-        // has settled, which can be before the copy has run).
-        for c in copies {
-            retire(c.from);
-            retire(c.to);
+        let mut copies = COPIES.take();
+        let mut holds = HOLDS.take();
+        crate::pieces::take_into(&mut copies, &mut holds);
+        if !copies.is_empty() {
+            crate::sparse::send(self);
+            batch.record(self, &copies, true);
+            crate::pieces::sent(&copies);
+            // This submission runs behind the copies. Retain every original
+            // upload and destination, even if the planner elided its bytes.
+            for c in copies.drain(..) {
+                retire(c.from);
+                retire(c.to);
+            }
+            if !holds.is_empty() {
+                // Keep the publication vector warm. Move its pins to one
+                // right-sized retirement outside the queue lock.
+                let mut pins = Vec::with_capacity(holds.len());
+                pins.append(&mut holds);
+                retire(pins);
+            }
         }
+        copies.shrink_to(65_536);
+        holds.shrink_to(65_536);
+        COPIES.set(copies);
+        HOLDS.set(holds);
     }
 
     /// Ahead of submission `number`'s lists: what waits in
@@ -14676,7 +14780,7 @@ impl HostList {
     }
 
     fn budget_with_notes(&self, notes: bool) -> Option<u64> {
-        let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
+        let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref().map(|b| &b.resource);
         // The clamp reads and updates this budget entirely on the GPU.
         // Only the per-frame debug reports consume the copy in mapped RAM.
         // Keep a list on its mapped path once it has started collecting notes.
@@ -14751,11 +14855,25 @@ impl HostList {
     /// them itself (`WriteBufferImmediate`). The clamp charges them with
     /// atomics, at least two in a row for every clamp; in mapped memory on
     /// a card of its own each of them crosses the bus.
-    fn make_card_budget(&self) -> Option<ID3D12Resource> {
+    fn make_card_budget(&self) -> Option<CardBudget> {
         self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
-        let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
-        name(&buffer, || "indirect budget".to_owned());
-        Some(buffer)
+        let h = host()?;
+        let space = crate::heaps::tiles(
+            &h.device,
+            crate::heaps::Kind::Card,
+            Pool::Bind,
+            D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64,
+        );
+        let budget = CardBudget::allocate(
+            space,
+            |space| h.uav_buffer_from(space.heap(), space.at(), 256),
+            || {
+                BUDGET_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                h.uav_buffer(Pool::Bind, 256)
+            },
+        )?;
+        name(&budget.resource, || "indirect budget".to_owned());
+        Some(budget)
     }
 
     /// Records, before the list's first clamp, the zeroing of the card's
@@ -14796,9 +14914,10 @@ impl HostList {
         if !self.deferred().budget_zeroed {
             return;
         }
-        let Some(Some(card)) = self.card_budget.get() else {
+        let Some(Some(budget)) = self.card_budget.get() else {
             return;
         };
+        let card = &budget.resource;
         self.note_gpu_work();
         // SAFETY: an open list; both buffers are the list's own. The
         // mapped one is promoted from common to the copy destination.
@@ -16603,11 +16722,12 @@ impl Meter {
         }
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
+        let fallbacks = BUDGET_FALLBACKS.swap(0, Ordering::Relaxed);
         let [spent, full] = [0, 1].map(|i| BUDGET_SPENT[i].swap(0, Ordering::Relaxed));
         tracing::debug!(
             "indirect mesh dispatches: the largest group count asked for {mesh_largest} (run: at most 65535), {mesh_groups:.0} groups asked per frame \
              by records clamped for their own draw (alone or replayed); the most of a list's indirect budget one run spent {:.2}%, \
-             {full} runs spent all of it (their later records ran empty)",
+             {full} runs spent all of it (their later records ran empty), {fallbacks} committed budget attempts",
             spent as f64 * 100.0 / f64::from(crate::indirect::BUDGET),
         );
         #[cfg(feature = "diagnostics")]
