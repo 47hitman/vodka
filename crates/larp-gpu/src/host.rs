@@ -4582,7 +4582,7 @@ impl<T> CardConstPool<T> {
         if frame.saturating_sub(self.window_frame) < PRESSURE_WINDOW {
             return removed;
         }
-        if frame.saturating_sub(self.last_alloc_frame) >= ALLOCATION_COOLDOWN {
+        if frame.saturating_sub(self.last_alloc_frame) >= ALLOCATION_COOLDOWN || self.bytes > (16 << 20) {
             let mut budget = self.bytes.saturating_sub(8 << 20).min(8 << 20);
             for (i, bin, size) in [(1, &mut self.full, CARD_CONST_FULL), (0, &mut self.first, CARD_CONST_FIRST)] {
                 let n = self.min_unused[i].saturating_sub(2).min((budget / size) as usize);
@@ -4604,14 +4604,14 @@ impl<T> Spare<T> {
         let cold = self.prev_min_full.min(self.min_unused[1]);
         let mut removed = Vec::new();
         let ready = frame.saturating_sub(self.last_alloc_frame) >= ALLOCATION_COOLDOWN;
-        let trim = if pressure { ready } else { cold >= 2 };
+        let trim = if pressure { ready || cold >= 2 } else { cold >= 2 };
         if rotate && trim {
             let mut budget = self.card_bytes.saturating_sub(16 << 20).min(4 * SCRATCH_CHUNK);
             for (i, bin, size) in [(1, &mut self.full, SCRATCH_CHUNK), (0, &mut self.first, SCRATCH_FIRST)] {
-                if i == 0 && !pressure {
+                if i == 0 && !(pressure && ready) {
                     break;
                 }
-                let unused = if pressure { self.min_unused[i] } else { cold };
+                let unused = if pressure && ready { self.min_unused[i] } else { cold };
                 let n = unused.saturating_sub(1).min((budget / size) as usize);
                 drain_cold(bin, n, self.is_card, &mut removed);
                 self.unused[i] -= n;
@@ -4826,6 +4826,22 @@ mod scratch_pool_tests {
         assert_eq!(pool.trim(190, true), [0]);
         assert_eq!(pool.card_bytes, 9 * SCRATCH_CHUNK);
         assert!(pool.trim(191, true).is_empty());
+    }
+
+    #[test]
+    fn pressure_trim_reclaims_two_window_cold_chunks_during_cooldown() {
+        let mut pool = Spare::with_card(|_: &usize| true);
+        pool.give(&mut (0..10).map(|i| (i, SCRATCH_CHUNK)).collect());
+        pool.last_alloc_frame = 100;
+        assert!(pool.trim(100, true).is_empty());
+        assert!(pool.trim(145, true).is_empty());
+        // Simulate a fresh allocation resetting the cooldown while 4 chunks
+        // stayed cold across two consecutive pressure windows.
+        let mut hot: Vec<_> = (0..6).map(|_| (pool.take(SCRATCH_CHUNK).unwrap(), SCRATCH_CHUNK)).collect();
+        pool.give(&mut hot);
+        pool.last_alloc_frame = 185;
+        assert_eq!(pool.trim(190, true), [0, 1, 2]);
+        assert_eq!(pool.card_bytes, 7 * SCRATCH_CHUNK);
     }
 
     #[test]
