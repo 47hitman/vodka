@@ -896,7 +896,8 @@ impl BindTrace {
     }
 }
 
-pub(crate) struct HostPipeline {
+/// Device objects and binding locations produced by the root/PSO builder.
+pub(crate) struct BuiltPipeline {
     pub(crate) bind_trace: Option<Box<BindTrace>>,
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
@@ -936,6 +937,105 @@ pub(crate) struct HostPipeline {
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
     /// Precomputed `(root_param, dword_index)` for `USER_GROUP_BASE` on compute pipelines.
     pub(crate) group_base: Option<(u32, u32)>,
+}
+
+/// Runtime metadata belongs to the finished pipeline. The same translation
+/// (and its Plan) can occur at different root offsets and with a different
+/// data volatility depending on the other stage.
+pub(crate) struct HostPipeline {
+    built: BuiltPipeline,
+    pub(crate) static_data_params: u64,
+    pub(crate) rtas_params: u64,
+}
+
+impl std::ops::Deref for HostPipeline {
+    type Target = BuiltPipeline;
+
+    fn deref(&self) -> &BuiltPipeline {
+        &self.built
+    }
+}
+
+impl std::ops::DerefMut for HostPipeline {
+    fn deref_mut(&mut self) -> &mut BuiltPipeline {
+        &mut self.built
+    }
+}
+
+#[derive(Default)]
+struct ParamMasks {
+    data: u64,
+    rtas: u64,
+}
+
+impl ParamMasks {
+    fn mark(&mut self, param: u32, rtas: bool) {
+        // The builder rejects layouts over 64 DWORDs. Do not wrap an
+        // invalid index onto an unrelated low parameter in any build.
+        let Some(bit) = 1u64.checked_shl(param) else { return };
+        self.data |= bit;
+        if rtas {
+            self.rtas |= bit;
+        }
+    }
+
+    fn srv(&mut self, param: u32, slot: u8, stores: bool) {
+        use larp_shader::emit::{SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, sites};
+        // SLOT_TABLES is a read-only scratch table even in a writing
+        // pipeline. System root descriptors are always data-volatile.
+        let rtas = sites::is_rtas_slot(slot);
+        if slot == SLOT_TABLES || rtas || (!stores && !matches!(slot, SLOT_MEMORY | SLOT_SHIFTS | SLOT_STRIDES)) {
+            self.mark(param, rtas);
+        }
+    }
+
+    fn table(&mut self, param: u32, kind: D3D12_DESCRIPTOR_RANGE_TYPE, flags: D3D12_DESCRIPTOR_RANGE_FLAGS) {
+        // In RS 1.1 descriptor volatility is independent of data volatility.
+        // SRV/CBV data is static while set by default, UAV data is volatile.
+        let static_data = match kind {
+            D3D12_DESCRIPTOR_RANGE_TYPE_SRV | D3D12_DESCRIPTOR_RANGE_TYPE_CBV => {
+                flags & D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE == D3D12_DESCRIPTOR_RANGE_FLAG_NONE
+            }
+            D3D12_DESCRIPTOR_RANGE_TYPE_UAV => {
+                let explicit = D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC
+                    | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE;
+                flags & explicit != D3D12_DESCRIPTOR_RANGE_FLAG_NONE
+            }
+            _ => false,
+        };
+        if static_data {
+            self.mark(param, false);
+        }
+    }
+}
+
+fn derive_static_param_masks(stages: &[Stage]) -> (u64, u64) {
+    let stores = stages.iter().any(|s| s.translated().stores);
+    let mut masks = ParamMasks::default();
+    for s in stages {
+        // Both ordinary and promoted CBVs are static. Constants, sampler
+        // tables and all current root and promoted UAVs carry no static data.
+        for &(_, param) in &s.root_cbvs {
+            masks.mark(param, false);
+        }
+        for &(_, _, param) in &s.promoted_cbvs {
+            masks.mark(param, false);
+        }
+        for &(slot, param) in &s.root_srvs {
+            masks.srv(param, slot, stores);
+        }
+        for &(idx, _, _, _, param) in &s.promoted_srvs {
+            masks.srv(param, larp_shader::emit::PROMOTED_SRV_BASE + idx, stores);
+        }
+        for &(_, _, _, shape, param) in &s.promoted_table_srvs {
+            masks.table(param, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, table_srv_range_flags([shape], stores));
+        }
+        if let Some(bundle) = &s.promoted_bundle {
+            let flags = table_srv_range_flags(bundle.entries.iter().map(|e| e.4), stores);
+            masks.table(bundle.param, D3D12_DESCRIPTOR_RANGE_TYPE_SRV, flags);
+        }
+    }
+    (masks.data, masks.rtas)
 }
 
 /// The sun-tile depth pass and classifier can misclassify whole 16x16 tiles
@@ -999,7 +1099,7 @@ fn retry_lean(can_reduce: bool, error: &windows::core::Error) -> bool {
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
-fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline> {
+fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<BuiltPipeline> {
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&reason) {
@@ -1021,9 +1121,10 @@ impl HostPipeline {
                 tracing::info!(?shaders, "sun-tile guard active: using unpromoted bindings");
             });
         }
-        let pipeline = Self::build(shaders, g, quad, false, if guarded { LeanStages::All } else { LeanStages::None })?;
+        let lean = if guarded { LeanStages::All } else { LeanStages::None };
+        let built = BuiltPipeline::build(shaders, g, quad, false, lean)?;
         // Derive bind-only metadata after all root-budget and fallback retries.
-        for stage in &pipeline.stages {
+        for stage in &built.stages {
             stage.plan.promoted_slots.get_or_init(|| {
                 promoted_slots(
                     &stage.promoted_srvs,
@@ -1033,13 +1134,22 @@ impl HostPipeline {
                 )
             });
         }
-        Some(pipeline)
+        let (static_data_params, rtas_params) = derive_static_param_masks(&built.stages);
+        Some(HostPipeline { built, static_data_params, rtas_params })
     }
+}
 
+// Keep the cache-pinned builder independent of the runtime binding metadata.
+use super::{blobs, quad_mask_stage, samplers};
+mod builder {
+use super::*;
+use super::BuiltPipeline as HostPipeline;
+
+impl HostPipeline {
     /// With `fallback`, replaced stages run their translation instead; with
     /// `lean`, the stages it names (a quad mask variant included) run their
     /// translation with nothing promoted.
-    fn build(
+    pub(super) fn build(
         shaders: &[Arc<Shader>],
         g: Option<&GraphicsState>,
         quad: bool,
@@ -1990,6 +2100,8 @@ impl HostPipeline {
     }
 }
 
+}
+
 /// The host's cached pipeline in `cached` (none: an empty one), as a
 /// description or a stream gives it at creation (`pipeline::blobs`).
 fn cached_pso(cached: Option<&[u8]>) -> D3D12_CACHED_PIPELINE_STATE {
@@ -2430,6 +2542,112 @@ mod tests {
             unreplaced: OnceLock::new(),
             quad: OnceLock::new(),
         })
+    }
+
+    fn binding_stage(stores: bool) -> Stage {
+        use larp_shader::emit::{SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, sites::SLOT_RTAS};
+        let shader = guard_shader("pixel", "0000000000000000");
+        let translated = Translated {
+            host: larp_shader::emit::HostShader {
+                stage: larp_shader::HwStage::Ps,
+                dxil: vec![],
+                user_data: vec![],
+                samplers: vec![],
+                static_samplers: vec![],
+                root_cbvs: vec![],
+                root_srvs: vec![],
+                root_uavs: vec![],
+                root_indexed_views: vec![],
+                half_views: vec![],
+                half_accesses: 0,
+                lds_meetings: [0; 2],
+                constant_reads: vec![],
+                slot_views: vec![],
+                promoted_cbvs: vec![],
+                promoted_srvs: vec![],
+                promoted_table_srvs: vec![],
+                promoted_bundle: 0,
+                promoted_samplers: vec![],
+                promoted_table_uavs: vec![],
+                raw_uav_shift_base: 0,
+                packed_shifts: false,
+            },
+            used: vec![],
+            stores,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+            replaced: false,
+            dxil: Default::default(),
+            plan: OnceLock::new(),
+        };
+        let plan = translated.plan();
+        assert!(shader.translated.set(Some(translated)).is_ok());
+        Stage {
+            shader,
+            user_data: Some((0, 8)),
+            root_cbvs: vec![(1, 1)],
+            promoted_cbvs: vec![(2, 0, 2)],
+            root_srvs: vec![
+                (3, 3), (SLOT_RTAS, 4), (SLOT_TABLES, 5),
+                (SLOT_SHIFTS, 6), (SLOT_STRIDES, 7), (SLOT_MEMORY, 8),
+            ],
+            promoted_srvs: vec![(0, 0, 0, 4, 9)],
+            promoted_table_srvs: vec![(0, 0, 0, 11, 10)],
+            promoted_bundle: Some(BundlePlan { param: 11, count: 2, entries: vec![(0, 0, 0, 0, 10)] }),
+            root_uavs: vec![(1, 12)],
+            promoted_table_uavs: vec![(0, 0, 0, 11, 13)],
+            promoted_uav_bundle: Some(BundlePlan { param: 14, count: 2, entries: vec![] }),
+            promoted_samplers: vec![(0, 0, 1, 15)],
+            walks_listed: false,
+            heap_structures: false,
+            quad: false,
+            fallback: false,
+            lean: false,
+            plan,
+        }
+    }
+
+    #[test]
+    fn static_param_masks_use_final_indices_and_pipeline_wide_stores() {
+        let read = binding_stage(false);
+        let always = (1 << 1) | (1 << 2) | (1 << 4) | (1 << 5);
+        let read_only = (1 << 3) | (1 << 9) | (1 << 10) | (1 << 11);
+        assert_eq!(derive_static_param_masks(&[]), (0, 0));
+        assert_eq!(derive_static_param_masks(std::slice::from_ref(&read)), (always | read_only, 1 << 4));
+        let mut writer = binding_stage(true);
+        writer.root_srvs = vec![(larp_shader::emit::sites::SLOT_RTAS + 1, 16)];
+        assert_eq!(derive_static_param_masks(&[read, writer]), (always | (1 << 16), (1 << 4) | (1 << 16)));
+    }
+
+    #[test]
+    fn static_param_masks_cover_rs11_range_defaults_and_explicit_flags() {
+        let mut masks = ParamMasks::default();
+        for kind in [D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_DESCRIPTOR_RANGE_TYPE_CBV] {
+            masks.table(0, kind, D3D12_DESCRIPTOR_RANGE_FLAG_NONE);
+            masks.table(1, kind, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE);
+            masks.table(2, kind, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE);
+            masks.table(3, kind, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE);
+            masks.table(4, kind, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC);
+            assert_eq!(masks.data, 0b11011);
+            masks = ParamMasks::default();
+        }
+        let uav = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+        masks.table(0, uav, D3D12_DESCRIPTOR_RANGE_FLAG_NONE);
+        masks.table(1, uav, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE);
+        masks.table(2, uav, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC);
+        masks.table(3, uav, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE);
+        masks.table(4, D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE);
+        assert_eq!((masks.data, masks.rtas), (0b01100, 0));
+    }
+
+    #[test]
+    fn static_param_masks_never_wrap_oversized_root_indices() {
+        let mut masks = ParamMasks::default();
+        masks.mark(63, true);
+        masks.mark(64, true);
+        masks.mark(u32::MAX, false);
+        assert_eq!((masks.data, masks.rtas), (1 << 63, 1 << 63));
     }
 
     #[test]
