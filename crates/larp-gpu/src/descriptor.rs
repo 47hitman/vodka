@@ -358,7 +358,61 @@ pub(crate) fn view_slot_returning(handle: u64) {
 /// since; a submission's drain: a slot that shows a loaded handle whose
 /// levels it sent), as `by` makes it.
 pub(crate) fn remake(handle: u64, by: host::By) {
-    with_host_or_pending(handle, |host, index| host.remake(index, handle, by));
+    with_host_or_pending(handle, |host, index| host.remake(index, handle, by, None));
+}
+
+/// Pin only a materialized host heap between slots. A placement can be
+/// reused after destruction, so check the registry generation on every hit.
+struct BatchHeap {
+    range: std::ops::Range<u64>,
+    generation: u64,
+    step: u64,
+    host: Arc<host::HostHeap>,
+}
+
+impl BatchHeap {
+    fn resolve(handle: u64) -> Option<Self> {
+        let ranges = SHADER_HEAPS.read();
+        let i = ranges.iter().position(|&(start, end, _)| (start..end).contains(&handle))?;
+        let (start, end, at) = ranges[i];
+        // Overlapping placements must preserve shader_slot's first match.
+        if ranges[..i].iter().any(|&(a, b, _)| a < end && start < b) {
+            return None;
+        }
+        // SAFETY: removal at heap destruction needs the write lock.
+        let heap = unsafe { &*(at as *const Heap) };
+        Some(Self {
+            range: start..end,
+            generation: SHADER_HEAPS.generation.load(std::sync::atomic::Ordering::Relaxed),
+            step: u64::from(increment(heap.desc.kind)?),
+            host: heap.host.get()?.as_ref()?.clone(),
+        })
+    }
+
+    fn contains(&self, handle: u64) -> bool {
+        self.range.contains(&handle) && self.generation != u64::MAX
+            && self.generation == SHADER_HEAPS.generation.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+pub(crate) fn remake_batch(handles: &[u64], by: host::By, force_level_refresh: bool) {
+    if handles.is_empty() {
+        return;
+    }
+    let mut last: Option<BatchHeap> = None;
+    let mut batch = host::RemakeBatch::new(force_level_refresh, handles.len());
+    for &handle in handles {
+        if !last.as_ref().is_some_and(|heap| heap.contains(handle)) {
+            last = BatchHeap::resolve(handle);
+        }
+        if let Some(heap) = &last {
+            let index = ((handle - heap.range.start) / heap.step) as u32;
+            heap.host.remake(index, handle, by, Some(&mut batch));
+        } else {
+            // Preserve first-bind replay, including a concurrent publication.
+            with_host_or_pending(handle, |host, index| host.remake(index, handle, by, Some(&mut batch)));
+        }
+    }
 }
 
 /// The title address of the top level that the structure view at `handle`
@@ -1934,11 +1988,15 @@ fn event_record(handle: u64, view: View) {
     // A persistent table's lock, if this is one's slot in a rewrite, before
     // the host heap's lock below, not under it.
     crate::tablefill::will_write(handle, 1);
-    apart_from_makings(handle, || {
+    let in_shader_heap = apart_from_makings(handle, || {
         crate::texevents::slot_writing(handle, u64::from(generation) << 32 | u64::from(i));
         write_words_in_table(handle, i, generation, Some(carried));
     });
-    crate::texevents::slot_written(handle);
+    // Visibility is fixed at heap creation. A CPU record copied into a
+    // shader heap is mirrored by the copy at its destination.
+    if in_shader_heap {
+        crate::texevents::slot_written(handle);
+    }
 }
 
 /// Runs `f`, a write at `handle`, while no making of the slot's host slot
@@ -1947,24 +2005,22 @@ fn event_record(handle: u64, view: View) {
 /// lock its making replays the slots written by then under ([`Heap::host`]).
 /// `f` may take the texture registry's lock (after those, as every making
 /// does) and no lock of this module's.
-fn apart_from_makings<R>(handle: u64, f: impl FnOnce() -> R) -> R {
+/// Returns whether the slot belongs to a shader-visible heap, including
+/// one still waiting for its first bind.
+fn apart_from_makings(handle: u64, f: impl FnOnce()) -> bool {
     let Some((heap, index)) = shader_slot(handle) else {
-        return f();
+        f();
+        return false;
     };
-    if let Some(host) = heap.host.get() {
-        return match host {
-            Some(host) => host.apart(index, f),
-            None => f(),
-        };
-    }
-    let pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+    let pending = heap.host.get().is_none().then(|| heap.pending.lock().unwrap_or_else(|e| e.into_inner()));
     match heap.host.get() {
         Some(Some(host)) => {
             drop(pending);
-            host.apart(index, f)
+            host.apart(index, f);
         }
         _ => f(),
     }
+    true
 }
 
 pub(crate) extern "system" fn create_placed_uav(
@@ -2359,6 +2415,29 @@ mod placed_view_tests {
         let word = AtomicU64::new(STRIPE_DONE);
         wait_for_writer(&word, 1);
         assert_eq!(word.load(Ordering::Acquire), STRIPE_DONE);
+    }
+
+    #[test]
+    fn non_shader_slot_does_not_enqueue_mirror() {
+        let mut slot = [0u32; 8];
+        let handle = slot.as_mut_ptr() as u64;
+        let resource = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 1, 0, 0];
+        let mut desc = [0; 16];
+        desc[..6].copy_from_slice(&[28, 4, 5768, 0, 0, 1]);
+        let view = View::Placed(false, resource, desc);
+        event_record(handle, view.clone());
+        assert_eq!(slot[0], VIEW_TAG);
+        assert!(!crate::texevents::take_test_mirror(handle));
+
+        let mut heap = test_view_heap();
+        heap.start = handle;
+        heap.desc.count = 1;
+        let at = std::ptr::from_ref(&*heap) as usize;
+        SHADER_HEAPS.change(|ranges| ranges.push((handle, heap.end(), at)));
+        event_record(handle, view);
+        assert!(crate::texevents::take_test_mirror(handle));
+        remake_batch(&[handle], host::By::Drain, false);
+        assert_eq!(*heap.pending.lock().unwrap(), [0]);
     }
 
     #[test]
