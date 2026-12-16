@@ -12,7 +12,7 @@ registerHooks({
     return next(specifier === './controls' ? specifier + '.ts' : specifier, context)
   },
 })
-const { evaluateConfigFit, fitSignature, trimEdits, presetAdvice } = await import('../src/budget.ts')
+const { evaluateConfigFit, fitSignature, trimEdits, presetAdvice, minimumVramAdvice } = await import('../src/budget.ts')
 const cases = JSON.parse(readFileSync(new URL('budget-cases.json', import.meta.url)))
 const config = (launch = {}) => ({
   launch: { console: 'series-s', resolution: 'default', dlssPreset: 'default', dlssInt8: 'off', ...launch },
@@ -207,12 +207,58 @@ test('trim restores inherited choices and never offers a no-op on a small GPU', 
   assert.match(app.renderFitHint(), /dismiss-fit/)
 })
 
+test('6 GB stays over after Trim, explains the minimum in both views and keeps Undo', () => {
+  const app = fixture()
+  app.hardware = { ...ampere, vramBytes: 6 * 2 ** 30 }
+  app.config = config()
+  app.values = { texture_detail: '2 levels down' }
+  assert.match(app.renderFitHint(), /trim-fit/)
+  assert.ok(!app.renderFitHint().includes(minimumVramAdvice))
+  app.handleFitAction('trim-fit')
+  const fit = app.currentFit()
+  assert.equal(fit.verdict, 'over')
+  assert.equal(fit.estimated_gb, 5.4)
+  assert.equal(fit.budget_gb, 5.28)
+  assert.deepEqual(fit.trim_actions, [])
+  assert.ok(app.renderFitBar(fit).includes(minimumVramAdvice))
+  assert.match(app.renderFitBar(fit), /5\.4 \/ 5\.28 GB usable/)
+  assert.ok(app.renderFitHint().includes(minimumVramAdvice))
+  assert.doesNotMatch(app.renderFitHint(), /trim-fit/)
+  assert.match(app.renderFitHint(), /undo-fit/)
+  app.handleFitAction('undo-fit')
+  assert.deepEqual(app.values, { texture_detail: '2 levels down' })
+  assert.match(app.renderFitHint(), /trim-fit/)
+
+  app.values.upscaler_mode = 'performance'
+  assert.ok(app.renderFitHint().includes(minimumVramAdvice))
+  assert.doesNotMatch(app.renderFitHint(), /trim-fit|undo-fit/)
+  app.handleFitAction('trim-fit')
+  assert.equal(app.writes.length, 2)
+  app.handleFitAction('dismiss-fit')
+  assert.equal(app.renderFitHint(), '')
+  assert.ok(app.renderFitBar(app.currentFit()).includes(minimumVramAdvice))
+})
+
+test('minimum warning uses physical memory before rounding and only applies when over', () => {
+  const cfg = config({ resolution: '7680x4320' })
+  const values = { upscaler_mode: 'performance' }
+  for (const vramBytes of [7.5 * 2 ** 30 - 1, 7.5 * 2 ** 30, 8 * 2 ** 30]) {
+    const fit = evaluateConfigFit({ ...ampere, vramBytes }, cfg, values)
+    assert.equal(fit.verdict, 'over')
+    assert.deepEqual(fit.trim_actions, [])
+    assert.equal(fit.reasons[0].key === minimumVramAdvice, vramBytes < 7.5 * 2 ** 30)
+  }
+  const tight = evaluateConfigFit({ ...ampere, vramBytes: 6.25 * 2 ** 30 }, config(), values)
+  assert.equal(tight.verdict, 'tight')
+  assert.notEqual(tight.reasons[0].key, minimumVramAdvice)
+})
+
 test('VRAM labels and all structured reasons are translated across the 13 catalogs', async () => {
   const locales = new URL('../src/locales/', import.meta.url)
   const files = readdirSync(locales).filter(file => file.endsWith('.ts'))
   assert.equal(files.length, 13)
   const keys = ['Approx. VRAM fit', '{0} / {1} GB usable', 'Heavy VRAM', 'Experimental', 'Trim to fit', 'Undo',
-    'Graphics settings trimmed.', 'Dismiss', presetAdvice,
+    'Graphics settings trimmed.', 'Dismiss', presetAdvice, minimumVramAdvice,
     'Estimated VRAM use meets or exceeds the usable budget of {0} GB.', 'At most {0} GB of VRAM headroom.',
     ...fixture().currentFit().segments.slice(1).map(s => s.labelKey)]
   for (const file of files) {
