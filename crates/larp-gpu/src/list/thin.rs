@@ -174,6 +174,13 @@ fn release_refs(refs: Vec<usize>) {
     }
 }
 
+static EMPTY_LISTS_ELIDED: AtomicU64 = AtomicU64::new(0);
+
+#[allow(dead_code)] // Available to the host's telemetry.
+pub(crate) fn empty_lists_elided() -> u64 {
+    EMPTY_LISTS_ELIDED.load(Relaxed)
+}
+
 /// What a title list keeps: the recording being written and its words not
 /// handed over yet.
 #[derive(Default)]
@@ -187,6 +194,10 @@ pub(super) struct Front {
     /// Last object retained for this recording (avoids redundant atomics on
     /// repeated binds of the same PSO/heap).
     last_ref: usize,
+    /// Any command whose translation could be observed outside this list.
+    has_work: bool,
+    /// Even a state-only prefix can have external work recorded on its back.
+    handed_any: bool,
     closed: bool,
     submitted: bool,
     /// Blocks [`allocate_upload`] handed out while nothing was recorded (the
@@ -252,6 +263,8 @@ impl Front {
         let recording = Arc::new(Recording::new(kind));
         self.recording = Some(recording);
         self.unrecorded.clear();
+        self.has_work = false;
+        self.handed_any = false;
         self.closed = false;
         self.submitted = false;
         self.retain(pipeline);
@@ -264,6 +277,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.has_work |= !is_pure_state_op(command[0]);
         // Include the header in the same append. Only the following words count as arguments.
         command[0] |= (N as u64 - 1) << 16;
         self.words.extend_from_slice(&command);
@@ -277,6 +291,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.has_work |= !is_pure_state_op(op);
         let at = self.words.len();
         self.words.push(0);
         self.words.extend_from_slice(args);
@@ -305,6 +320,7 @@ impl Front {
         let words = if self.closed {
             std::mem::take(&mut self.words)
         } else {
+            self.handed_any = true;
             std::mem::replace(&mut self.words, take_word_buf())
         };
         let word_count = words.len() as u64;
@@ -353,8 +369,20 @@ impl Front {
         if self.closed {
             return;
         }
-        self.put([CLOSE]);
         self.closed = true;
+        let Some(recording) = &self.recording else { return };
+        // RESET can emit a timestamp even before the first title command.
+        // Decide before appending CLOSE, which could itself fill the chunk.
+        if !self.has_work && !self.handed_any && !larp_tracy::ON && !crate::cardzones::times() {
+            recording.mark_empty_done();
+            self.last_ref = 0;
+            give_back_to([std::mem::take(&mut self.words)], &WORDS);
+            release_refs(std::mem::take(&mut self.refs));
+            EMPTY_LISTS_ELIDED.fetch_add(1, Relaxed);
+            return;
+        }
+        // Zero arguments. Hand over once, without taking a replacement buffer.
+        self.words.push(CLOSE);
         self.hand_over();
     }
 }
@@ -443,25 +471,26 @@ fn give_back(streams: Vec<Vec<u64>>) {
     give_back_to(streams, &WORDS);
 }
 
-fn give_back_to(streams: Vec<Vec<u64>>, pool: &Mutex<Pool>) {
+fn give_back_to(mut streams: impl AsMut<[Vec<u64>]>, pool: &Mutex<Pool>) {
+    let streams = streams.as_mut();
     if streams.is_empty() {
         return;
     }
-    let mut streams = streams.into_iter();
+    let mut streams = streams.iter_mut();
     let kept_local = TLS_WORDS.try_with(|c| {
         let mut local = c.borrow_mut();
         while local.len() < TLS_WORDS_MAX {
-            let Some(mut s) = streams.next() else { break };
+            let Some(s) = streams.next() else { break };
             if s.capacity() <= 16 * CHUNK {
                 s.clear();
-                local.push(s);
+                local.push(std::mem::take(s));
             }
         }
     });
     if kept_local.is_ok() && streams.len() != 0 {
         let mut words = held(pool);
-        // Leave rejected buffers in the iterator to be freed after unlocking.
-        for s in streams.as_mut_slice() {
+        // Rejected buffers stay in the caller's storage until after unlocking.
+        for s in streams {
             words.keep(s);
         }
     }
@@ -1312,6 +1341,19 @@ impl Recording {
         self.done.load(Acquire)
     }
 
+    /// No chunk escaped the front. A null back is omitted by submitted().
+    fn mark_empty_done(&self) {
+        let mut inner = held(&self.inner);
+        debug_assert!(!inner.scheduled && inner.back == 0 && inner.chunks.is_empty());
+        inner.closed = true;
+        self.done.store(true, Release);
+        let wake = inner.needs_wake(true, &self.waiters);
+        drop(inner);
+        if wake {
+            self.moved.notify_all();
+        }
+    }
+
     /// The list of ours it went to (null: none yet).
     fn back(&self) -> This {
         let p = self.back_ptr.load(Acquire);
@@ -1569,6 +1611,12 @@ impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
         if inner.back != 0 {
+            // FG inputs are keyed by the translated back, never the front.
+            // Its next RESET may now be arbitrarily far away if lists are
+            // elided. Retire abandoned inputs before pooling that back.
+            if *self.abandoned.get_mut() {
+                crate::dlssfg::discard_recording(inner.back as This);
+            }
             if !inner.closed {
                 // Left in the middle.
                 super::close(inner.back as This);
@@ -2307,6 +2355,28 @@ const TABLE: u64 = after(17);
 const ROOT_VIEW: u64 = after(18);
 // after(19) .. after(21): UAV clears and discards, recorded where the list has them (not in this line:
 // its list table leaves those methods unimplemented, so they are not written down).
+
+/// Only translation that can be discarded with a fresh, unshared back.
+/// RESET's initial pipeline is just stored. SET_PIPELINE logs first use,
+/// TOPOLOGY can warn once, TABLE can populate persistent layouts and TARGETS
+/// can publish G-buffer bindings. Keep all of those and unknown opcodes.
+#[inline]
+const fn is_pure_state_op(op: u64) -> bool {
+    matches!(
+        op,
+        RESET | CLOSE | VIEWPORTS | SCISSORS | BLEND_FACTOR | HEAPS | COMPUTE_CONSTANTS
+            | GRAPHICS_CONSTANTS | INDEX_BUFFER | VERTEX_BUFFERS | ROOT_VIEW
+    ) || op == Plain::COMPUTE_CONSTANT as u64
+        || op == Plain::GRAPHICS_CONSTANT as u64
+        // Capture, quad counters and CBV writer tracking run at translation
+        // under diagnostics. ROOT_VIEW already took its size on the front.
+        || (!cfg!(feature = "diagnostics")
+            && (op == Plain::STENCIL_REF as u64
+                || op == Plain::DEPTH_BOUNDS as u64
+                || op == Plain::QUAD_MASK as u64
+                || op == Plain::COMPUTE_VIEW as u64
+                || op == Plain::GRAPHICS_VIEW as u64))
+}
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -3840,6 +3910,7 @@ mod scheduler_tests {
     fn closed_front_releases_its_chunk_buffer_instead_of_hoarding_it() {
         let mut front = Front::default();
         front.begin(0, std::ptr::null());
+        front.put([Plain::DRAW as u64, 3, 1, 0, 0]);
         assert!(front.words.capacity() >= chunk());
         let recording = front.recording.clone().unwrap();
         held(&recording.inner).scheduled = true;
@@ -3989,6 +4060,170 @@ mod table_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod elision_tests {
+    use super::*;
+
+    // A pipeline header with non-deleting AddRef/Release slots. Reset only
+    // stores the initial pointer, so no device or pipeline is needed.
+    static HEADER: Table<3> = Table(object::missing_table::<{ object::PIPELINE }, 3>());
+
+    #[test]
+    fn state_only_recording_short_circuits_without_worker_or_host_list() {
+        let pipeline = Object::new(&HEADER);
+        let mut list = boxed(0, std::ptr::null(), Made::Front);
+        let this: This = (&raw mut *list).cast_const().cast();
+        assert_eq!(object::add_ref(&pipeline), 1);
+        assert_eq!(list_reset(this, this, &pipeline), S_OK);
+        assert_eq!(object::release(&pipeline), 1);
+        viewports(this, 1, &D3D12_VIEWPORT::default());
+        compute_constant(this, 0, 42, 0);
+        let (rec, storage, remaining) = {
+            let f = locked_front(this);
+            assert_eq!(f.refs.len(), 1);
+            (f.recording.clone().unwrap(), f.words.as_ptr(), chunk() - 1 - f.words.len())
+        };
+        // A final CLOSE would hit the handover threshold exactly.
+        let values = vec![0u32; (remaining - 3) * 2];
+        graphics_constants(this, 1, values.len() as u32, values.as_ptr(), 0);
+        assert_eq!(locked_front(this).words.len(), chunk() - 1);
+        let before = empty_lists_elided();
+        assert_eq!(list_close(this), S_OK);
+        if larp_tracy::ON || crate::cardzones::times() {
+            rec.wait(true);
+            assert_eq!(rec.handed.load(Acquire), 1);
+            return;
+        }
+        assert!(rec.done() && held(&rec.inner).closed);
+        assert!(empty_lists_elided() > before);
+        assert_eq!(rec.handed.load(Acquire), 0);
+        assert!(!held(&READY).queue.iter().any(|r| Arc::ptr_eq(r, &rec)));
+        assert!(rec.back().is_null() && host_list(this).is_none());
+        assert_eq!(object::add_ref(&pipeline), 1, "initial pipeline still pinned");
+        object::release(&pipeline);
+        {
+            let f = locked_front(this);
+            assert!(f.refs.is_empty() && f.last_ref == 0);
+            assert_eq!(f.words.capacity(), 0);
+        }
+        TLS_WORDS.with_borrow(|local| assert!(local.iter().any(|s| s.is_empty() && s.as_ptr() == storage)));
+        let lists = submitted(&[this, this]);
+        assert!(lists.is_empty() && detach_parts(&lists).is_empty());
+        assert!(submitted_as(this).is_null());
+    }
+
+    #[test]
+    fn side_effecting_opcodes_force_full_translation() {
+        // Independent inventory of the full stream, including all plain
+        // commands, reserved clear/discard slots and a future opcode.
+        let mut work = vec![
+            Plain::TOPOLOGY as u64, Plain::SET_PIPELINE as u64, Plain::DRAW as u64,
+            Plain::DRAW_INDEXED as u64, Plain::DISPATCH as u64, Plain::DISPATCH_X as u64,
+            Plain::DISPATCH_MESH as u64, Plain::DISPATCH_MESH_X as u64, Plain::COPY_BUFFER as u64,
+            Plain::COPY_RESOURCE as u64, Plain::COPY_RESOURCE_X as u64, Plain::COPY_MEMORY as u64,
+            Plain::RESOLVE as u64, Plain::BEGIN_QUERY as u64, Plain::END_QUERY as u64,
+            Plain::RESOLVE_QUERIES as u64, Plain::EXECUTE_INDIRECT as u64, Plain::WRITE32 as u64,
+            Plain::WRITE64 as u64, Plain::WAIT_VALUE as u64, Plain::WAIT_VALUE64 as u64,
+            Plain::SYNC_CACHE as u64, Plain::SYNC_WAIT as u64, UPLOAD, BARRIER, BARRIER_GROUPS,
+            TARGETS, CLEAR_RTV, CLEAR_DSV, COPY_TEXTURE, TABLE, after(19), after(20), after(21), 0xffff,
+        ];
+        if cfg!(feature = "diagnostics") {
+            work.extend([
+                Plain::STENCIL_REF as u64, Plain::DEPTH_BOUNDS as u64, Plain::QUAD_MASK as u64,
+                Plain::COMPUTE_VIEW as u64, Plain::GRAPHICS_VIEW as u64,
+            ]);
+        }
+        for op in 0..=ROOT_VIEW {
+            assert_eq!(is_pure_state_op(op), !work.contains(&op), "opcode {op}");
+        }
+        assert!((ROOT_VIEW + 1..=0xffff).all(|op| !is_pure_state_op(op)));
+        assert!(!is_pure_state_op(u64::MAX));
+        for op in work {
+            for blob in [false, true] {
+                let mut f = Front::default();
+                f.begin(0, std::ptr::null());
+                let rec = f.recording.clone().unwrap();
+                // Reserve the translator to inspect both writers' handoffs.
+                // Only UPLOAD owns data, so give it a real box and drain it.
+                held(&rec.inner).scheduled = true;
+                let arg = if op == UPLOAD {
+                    Box::into_raw(Box::new(Upload {
+                        block: vec![0; 16], place: 0, size: 16, _lifetime: None,
+                    })) as u64
+                } else {
+                    0
+                };
+                if blob {
+                    f.put_with(op, &[arg], &[]);
+                } else {
+                    f.put([op, arg]);
+                }
+                f.put([Plain::COMPUTE_CONSTANT as u64, 0, 1, 0]);
+                assert!(f.has_work && !f.handed_any, "opcode {op}, blob {blob}");
+                f.close();
+                assert!(!rec.done());
+                assert_eq!(rec.handed.load(Acquire), 1);
+                assert_eq!(held(&rec.inner).chunks[0].last(), Some(&CLOSE));
+                if op == UPLOAD {
+                    assert!(rec.run(true).is_none() && rec.done());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn handed_off_chunk_never_short_circuits_on_close() {
+        let mut list = boxed(0, std::ptr::null(), Made::Front);
+        let this: This = (&raw mut *list).cast_const().cast();
+        assert_eq!(list_reset(this, this, std::ptr::null()), S_OK);
+        // RT builds/copies and upscalers reach the back through this drain.
+        let back = for_external(this);
+        assert!(!back.is_null());
+        let rec = {
+            let f = locked_front(this);
+            assert!(f.handed_any && !f.has_work);
+            f.recording.clone().unwrap()
+        };
+        held(&rec.inner).scheduled = true;
+        assert_eq!(list_close(this), S_OK);
+        assert!(!rec.done());
+        assert_eq!(rec.handed.load(Acquire), 2);
+        assert!(rec.run(true).is_none() && rec.done());
+        assert_eq!(submitted(&[this]), [back]);
+    }
+
+    #[test]
+    fn short_circuit_handles_re_reset_and_drop_cleanly() {
+        let pipeline = Object::new(&HEADER);
+        let mut list = boxed(0, std::ptr::null(), Made::Front);
+        let this: This = (&raw mut *list).cast_const().cast();
+        assert_eq!(list_close(this), S_OK);
+        assert!(submitted(&[this]).is_empty());
+        assert_eq!(list_reset(this, this, &pipeline), S_OK);
+        let first = locked_front(this).recording.clone().unwrap();
+        draw(this, 3, 1, 0, 0);
+        assert_eq!(list_reset(this, std::ptr::null(), &pipeline), E_INVALIDARG);
+        assert!(Arc::ptr_eq(&first, locked_front(this).recording.as_ref().unwrap()));
+        assert_eq!(list_reset_x(this, this, &pipeline, 0), S_OK);
+        assert!(first.abandoned.load(Acquire));
+        let next = locked_front(this).recording.clone().unwrap();
+        assert!(!locked_front(this).has_work);
+        let lists = submitted(&[this]); // implicit close
+        if !larp_tracy::ON && !crate::cardzones::times() {
+            assert!(lists.is_empty() && next.done());
+        }
+        assert_eq!(list_close(this), S_OK);
+        assert_eq!(submitted(&[this]), lists);
+        assert_eq!(list_reset(this, this, &pipeline), S_OK);
+        assert_eq!(Arc::strong_count(&next), 1);
+        let last = Arc::downgrade(locked_front(this).recording.as_ref().unwrap());
+        drop(list); // unfinished recording
+        assert!(last.upgrade().is_none());
+        assert_eq!(object::add_ref(&pipeline), 1);
+        object::release(&pipeline);
     }
 }
 
