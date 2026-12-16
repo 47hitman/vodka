@@ -18,9 +18,9 @@
 #![cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 
 use std::collections::BTreeMap;
-use std::sync::RwLock;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, fence};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 /// What is counted per reservation.
 #[derive(Clone, Copy)]
@@ -704,53 +704,131 @@ static EXEC_READ_FAST: RangeSnapshot<HEAP_INLINE> = RangeSnapshot::new();
 /// Lock-free snapshot of merged [`GRAPHICS_HEAP`] address runs.
 static GRAPHICS_HEAP_FAST: RangeSnapshot<HEAP_INLINE> = RangeSnapshot::new();
 
+struct Page<const N: usize> {
+    slots: [(AtomicUsize, AtomicUsize); N],
+    next: OnceLock<Box<Page<N>>>,
+}
+
+impl<const N: usize> Page<N> {
+    const fn new() -> Self {
+        assert!(N > 0);
+        Self {
+            slots: [const { (AtomicUsize::new(0), AtomicUsize::new(0)) }; N],
+            next: OnceLock::new(),
+        }
+    }
+
+    fn published_next(&self) -> &Self {
+        self.next.get().expect("published reservation page missing")
+    }
+}
+
+/// Historical reservation labels only. Published slots and links never change,
+/// even if a later reservation in REGIONS relabels the same memory.
+struct RangeSet<const N: usize> {
+    writer: Mutex<()>,
+    published: AtomicUsize,
+    first: Page<N>,
+}
+
+impl<const N: usize> RangeSet<N> {
+    const fn new() -> Self {
+        Self { writer: Mutex::new(()), published: AtomicUsize::new(0), first: Page::new() }
+    }
+
+    /// Writers inherit the entire prefix through the mutex. Acquiring their
+    /// release count makes both endpoints and all links in that prefix visible.
+    /// A reader never visits a slot that a writer could still be filling.
+    #[inline]
+    fn ranges(&self) -> impl ExactSizeIterator<Item = (usize, usize)> + '_ {
+        let count = self.published.load(Acquire);
+        let mut page = &self.first;
+        (0..count).map(move |i| {
+            let index = i % N;
+            if index == 0 && i != 0 {
+                page = page.published_next();
+            }
+            let (base, end) = &page.slots[index];
+            (base.load(Relaxed), end.load(Relaxed))
+        })
+    }
+
+    fn add(&self, base: usize, len: usize) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let Some(end) = base.checked_add(len) else {
+            return false;
+        };
+        let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let mut ranges = self.ranges();
+        let count = ranges.len();
+        if ranges.any(|(b, e)| b <= base && end <= e) {
+            return false;
+        }
+        let next = count.checked_add(1).expect("reservation count overflow");
+        let mut page = &self.first;
+        for _ in 0..count.saturating_sub(1) / N {
+            page = page.published_next();
+        }
+        let index = count % N;
+        if index == 0 && count != 0 {
+            page = page.next.get_or_init(|| Box::new(Page::new()));
+        }
+        // After an interrupted append we reuse the unpublished slot and
+        // overwrite both words before allowing readers to see either.
+        let slot = &page.slots[index];
+        slot.0.store(base, Relaxed);
+        slot.1.store(end, Relaxed);
+        self.published.store(next, Release);
+        true
+    }
+
+    #[inline]
+    fn contains(&self, at: usize, len: usize) -> bool {
+        let end = at.saturating_add(len.max(1));
+        self.ranges().any(|(b, e)| b <= at && end <= e)
+    }
+
+    #[inline]
+    fn meets(&self, at: usize, len: usize) -> bool {
+        let end = at.saturating_add(len.max(1));
+        self.ranges().any(|(b, e)| b < end && at < e)
+    }
+
+    #[cfg(any(feature = "diagnostics", test))]
+    fn parts(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        if from >= to {
+            return Vec::new();
+        }
+        let mut parts: Vec<_> = self
+            .ranges()
+            .filter(|&(b, e)| b < to && from < e)
+            .map(|(b, e)| (from.max(b), to.min(e)))
+            .collect();
+        parts.sort_unstable();
+        parts
+    }
+}
+
 /// The write-combined heap's reservations.
-static WC_HEAPS: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
-/// Whether [`WC_HEAPS`] holds any range.
-static ANY_WC_HEAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WC_HEAPS: RangeSet<HEAP_INLINE> = RangeSet::new();
 
 /// Whether all of `[at, at + len)` lies in the write-combined heap's
 /// reservation; a `len` of 0 asks about the byte at `at`.
 pub(crate) fn in_wc_heap(at: usize, len: usize) -> bool {
-    if !ANY_WC_HEAP.load(Relaxed) {
-        return false;
-    }
-    let end = at.saturating_add(len.max(1));
-    WC_HEAPS
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .any(|&(base, n)| base <= at && end <= base + n)
+    WC_HEAPS.contains(at, len)
 }
 
 /// Whether any of `[at, at + len)` lies in the write-combined heap.
 pub(crate) fn meets_wc_heap(at: usize, len: usize) -> bool {
-    if !ANY_WC_HEAP.load(Relaxed) {
-        return false;
-    }
-    let end = at.saturating_add(len.max(1));
-    WC_HEAPS
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .any(|&(base, n)| base < end && at < base + n)
+    WC_HEAPS.meets(at, len)
 }
 
 /// The parts of `[from, to)` in the write-combined heap, in order.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn wc_heap_parts(from: usize, to: usize) -> Vec<(usize, usize)> {
-    if !ANY_WC_HEAP.load(Relaxed) || from >= to {
-        return Vec::new();
-    }
-    let mut parts: Vec<(usize, usize)> = WC_HEAPS
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .filter(|&&(base, n)| base < to && from < base + n)
-        .map(|&(base, n)| (from.max(base), to.min(base + n)))
-        .collect();
-    parts.sort_unstable();
-    parts
+    WC_HEAPS.parts(from, to)
 }
 
 /// Whether these arguments of `XMemVirtualAlloc` are the write-combined
@@ -762,15 +840,9 @@ pub(crate) fn is_wc_heap(kind: u32, flags: u64, protect: u32) -> bool {
 /// A reservation of `[base, base + len)` with these arguments: noted if it
 /// is the write-combined heap's.
 fn wc_heap(base: usize, len: usize, kind: u32, flags: u64, protect: u32) {
-    if (kind, flags, protect) != WC_HEAP {
+    if !is_wc_heap(kind, flags, protect) || !WC_HEAPS.add(base, len) {
         return;
     }
-    let mut heaps = WC_HEAPS.write().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(b, n)| b <= base && base + len <= b + n) {
-        return;
-    }
-    heaps.push((base, len));
-    ANY_WC_HEAP.store(true, Relaxed);
     tracing::debug!(
         base = format_args!("{base:#x}"),
         len = format_args!("{len:#x}"),
@@ -785,36 +857,24 @@ fn wc_heap(base: usize, len: usize, kind: u32, flags: u64, protect: u32) {
 const GPU_COHERENT: u32 = 0x2_0000;
 
 /// The reservations whose protection carries [`GPU_COHERENT`].
-static COHERENT: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
-/// Whether [`COHERENT`] holds any range.
-static ANY_COHERENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static COHERENT: RangeSet<HEAP_INLINE> = RangeSet::new();
 
 /// Whether all of `[at, at + len)` lies in one reservation labelled GPU
 /// coherent; a `len` of 0 asks about the byte at `at`.
 pub(crate) fn in_coherent(at: usize, len: usize) -> bool {
-    if !ANY_COHERENT.load(Relaxed) {
-        return false;
-    }
-    let end = at.saturating_add(len.max(1));
-    COHERENT
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .any(|&(base, n)| base <= at && end <= base + n)
+    COHERENT.contains(at, len)
+}
+
+fn is_coherent(protect: u32) -> bool {
+    protect & GPU_COHERENT != 0
 }
 
 /// A reservation of `[base, base + len)` with protection `protect`: noted
 /// if it is labelled GPU coherent.
 fn coherent(base: usize, len: usize, protect: u32) {
-    if protect & GPU_COHERENT == 0 {
-        return;
+    if is_coherent(protect) {
+        COHERENT.add(base, len);
     }
-    let mut all = COHERENT.write().unwrap_or_else(|e| e.into_inner());
-    if all.iter().any(|&(b, n)| b <= base && base + len <= b + n) {
-        return;
-    }
-    all.push((base, len));
-    ANY_COHERENT.store(true, Relaxed);
 }
 
 /// The title's heaps committed at their reservation: the write-combined
@@ -1901,6 +1961,229 @@ pub(crate) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Barrier, mpsc};
+    use std::time::Duration;
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn reservation_labels_match_only_the_wc_tuple_and_coherent_bit() {
+        assert!(is_wc_heap(0x2000_3000, 0x283, 0x2404));
+        assert!(!is_wc_heap(0x2000_2000, 0x283, 0x2404));
+        assert!(!is_wc_heap(0x2000_3000, 0x183, 0x2404));
+        assert!(!is_wc_heap(0x2000_3000, 0x283, 0x2004));
+        assert!(!is_coherent(0x2404));
+        assert!(!is_coherent(!0x2_0000));
+        assert!(is_coherent(0x2_0000));
+        assert!(is_coherent(0x2_2004));
+        assert!(is_coherent(u32::MAX));
+    }
+
+    #[test]
+    fn range_set_matches_reservation_vector_after_each_insert() {
+        fn check<const N: usize>() {
+            let set = RangeSet::<N>::new();
+            let mut old = Vec::<(usize, usize)>::new();
+            let max = usize::MAX;
+            let inputs = [
+                (12, 0), (max - 1, 2), (16, 8), (16, 8), (18, 2), (24, 8),
+                (20, 8), (12, 8), (8, 32), (0, 4), (max - 8, 8), (max, 1),
+            ];
+            for (base, len) in inputs {
+                let insert = len != 0 && base.checked_add(len).is_some_and(|end| {
+                    !old.iter().any(|&(b, n)| b <= base && end <= b + n)
+                });
+                assert_eq!(set.add(base, len), insert, "add({base}, {len})");
+                if insert {
+                    old.push((base, len));
+                }
+                assert!(set.ranges().eq(old.iter().map(|&(b, n)| (b, b + n))));
+                for at in (0..=41).chain(max - 9..=max) {
+                    for len in [0, 1, 2, 4, 8, 9, 16, 32, max] {
+                        let end = at.saturating_add(len.max(1));
+                        let inside = old.iter().any(|&(b, n)| b <= at && end <= b + n);
+                        let meets = old.iter().any(|&(b, n)| b < end && at < b + n);
+                        assert_eq!(set.contains(at, len), inside, "contains({at}, {len})");
+                        assert_eq!(set.meets(at, len), meets, "meets({at}, {len})");
+                    }
+                }
+                let windows = [(0, max), (14, 30), (21, 23), (24, 24), (32, 16), (max - 4, max)];
+                for (from, to) in windows {
+                    let mut expected = Vec::new();
+                    for &(b, n) in &old {
+                        let clipped = (from.max(b), to.min(b + n));
+                        if clipped.0 < clipped.1 {
+                            expected.push(clipped);
+                        }
+                    }
+                    expected.sort_unstable();
+                    assert_eq!(set.parts(from, to), expected);
+                }
+            }
+        }
+        check::<1>();
+        check::<2>();
+        check::<8>();
+    }
+
+    #[test]
+    fn range_set_allocates_only_on_new_page_boundaries() {
+        let set = RangeSet::<8>::new();
+        for count in 1..=17 {
+            let base = count * 16;
+            assert!(set.add(base, 8));
+            assert!(!set.add(base + 1, 7));
+            assert_eq!(set.ranges().len(), count);
+            assert!(set.contains(16, 8));
+            assert!(set.contains(base, 8));
+            assert!(!set.meets(base + 8, 8));
+            let mut page = &set.first;
+            for _ in 0..(count - 1) / 8 {
+                page = page.next.get().unwrap();
+            }
+            assert!(page.next.get().is_none(), "extra page at {count}");
+            assert!(set.ranges().eq((1..=count).map(|i| (16 * i, 16 * i + 8))));
+        }
+    }
+
+    #[test]
+    fn range_set_readers_ignore_unpublished_page_and_partial_pair() {
+        let set = Arc::new(RangeSet::<1>::new());
+        assert!(set.add(10, 10));
+        let before = set.ranges();
+        let writer = set.writer.lock().unwrap();
+        let page = set.first.next.get_or_init(|| Box::new(Page::new()));
+        let slot = &page.slots[0];
+        let check_reader = |published: bool| {
+            let start = Arc::new(Barrier::new(2));
+            let (ready, reader) = (start.clone(), set.clone());
+            let (tx, rx) = mpsc::sync_channel(1);
+            let thread = std::thread::spawn(move || {
+                ready.wait();
+                assert!(reader.contains(10, 10));
+                assert_eq!(reader.meets(20, 30), published);
+                assert_eq!(reader.contains(40, 10), published);
+                assert!(!reader.contains(60, 1));
+                tx.send(reader.parts(0, 100)).unwrap();
+            });
+            start.wait();
+            let expected = if published { &[(10, 20), (40, 50)][..] } else { &[(10, 20)][..] };
+            assert_eq!(rx.recv_timeout(TIMEOUT).unwrap(), expected);
+            thread.join().unwrap();
+        };
+        check_reader(false); // The link alone cannot extend the prefix.
+        // Simulate a stale end left by an interrupted append. Combining it
+        // with the new base would incorrectly cover address 60.
+        slot.1.store(100, Relaxed);
+        slot.0.store(40, Relaxed);
+        check_reader(false);
+        slot.1.store(50, Relaxed);
+        check_reader(false);
+        set.published.store(2, Release);
+        drop(writer);
+        assert!(before.eq([(10, 20)]));
+        check_reader(true);
+    }
+
+    #[test]
+    fn range_set_recovers_from_poison_before_publication() {
+        let set = RangeSet::<1>::new();
+        assert!(set.add(10, 10));
+        let interrupted = std::panic::catch_unwind(|| {
+            let _writer = set.writer.lock().unwrap();
+            let page = set.first.next.get_or_init(|| Box::new(Page::new()));
+            page.slots[0].0.store(30, Relaxed);
+            page.slots[0].1.store(100, Relaxed);
+            panic!("interrupted before publishing");
+        });
+        assert!(interrupted.is_err() && set.writer.is_poisoned());
+        assert!(set.ranges().eq([(10, 20)]));
+        assert!(set.add(50, 10));
+        assert!(!set.add(51, 1));
+        assert!(set.ranges().eq([(10, 20), (50, 60)]));
+        assert!(!set.meets(60, 40));
+    }
+
+    #[test]
+    fn range_set_concurrent_prefixes_are_complete_and_monotonic() {
+        const READERS: usize = 4;
+        const ROUNDS: usize = 128;
+        let set = Arc::new(RangeSet::<2>::new());
+        let start = Arc::new(Barrier::new(READERS + 2));
+        let (tx, rx) = mpsc::sync_channel(READERS + 2);
+        let mut threads = Vec::new();
+        // Each round both writers try the same interval, then add distinct
+        // partial overlaps. All intervals have equal length, so only identical
+        // attempts can be rejected, regardless of the order of the two lanes.
+        let mut oracle = Vec::new();
+        for i in 1..=ROUNDS {
+            for offset in [0, 4, 8] {
+                let base = i * 32 + offset;
+                oracle.push((base, base + 16));
+            }
+        }
+        for lane in [4, 8] {
+            let (set, start, tx) = (set.clone(), start.clone(), tx.clone());
+            threads.push(std::thread::spawn(move || {
+                start.wait();
+                let mut wins = 0;
+                for i in 1..=ROUNDS {
+                    let base = i * 32;
+                    wins += usize::from(set.add(base, 16));
+                    if i == 1 {
+                        start.wait();
+                    }
+                    assert!(set.add(base + lane, 16));
+                }
+                tx.send(wins).unwrap();
+            }));
+        }
+        for _ in 0..READERS {
+            let (set, start, tx) = (set.clone(), start.clone(), tx.clone());
+            let oracle = oracle.clone();
+            threads.push(std::thread::spawn(move || {
+                let mut prior = Vec::new();
+                let mut seen = vec![false; oracle.len()];
+                let deadline = std::time::Instant::now() + TIMEOUT;
+                start.wait();
+                // Capture an initial prefix before either writer can proceed
+                // beyond the first identical insert.
+                let first = set.ranges();
+                start.wait();
+                let mut prefix: Vec<_> = first.collect();
+                assert!(prefix.len() <= 1);
+                loop {
+                    assert!(prefix.starts_with(&prior));
+                    for pair in &prefix[prior.len()..] {
+                        let index = oracle.binary_search(pair).expect("torn or missing pair");
+                        assert!(!seen[index], "duplicate reservation");
+                        seen[index] = true;
+                        if index % 3 != 0 {
+                            assert!(seen[index - index % 3], "missing shared interval");
+                            if index >= 3 {
+                                assert!(seen[index - 3], "missing predecessor");
+                            }
+                        }
+                    }
+                    if prefix.len() == oracle.len() {
+                        break;
+                    }
+                    prior = prefix;
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::yield_now();
+                    prefix = set.ranges().collect();
+                }
+                tx.send(0).unwrap();
+            }));
+        }
+        drop(tx);
+        let wins: usize = (0..threads.len()).map(|_| rx.recv_timeout(TIMEOUT).unwrap()).sum();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+        assert_eq!(wins, ROUNDS);
+        assert_eq!(set.parts(0, usize::MAX), oracle);
+    }
 
     #[test]
     fn owned_index_pool_taken_and_bounds_exactness() {
