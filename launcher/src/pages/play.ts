@@ -89,7 +89,7 @@ function updateShaderDrawer(): void {
   if (msgEl) {
     if (hasDeterminate) {
       msgEl.textContent = state.shaderStats.compatibility ? t('Translating shaders in compatibility mode')
-        : done >= total ? t('Finishing…') : t('Translating shaders')
+        : done >= total ? t('Finishing…') : t('Preparing shaders')
     } else if (!state.process.message || /^preparing shaders$/i.test(state.process.message.trim()) || /^starting/i.test(state.process.message.trim())) {
       msgEl.textContent = state.firstRunPending ? t('Scanning game shader archives…') : t('Scanning game shader archives (~1–2 min on first pass)…')
     } else {

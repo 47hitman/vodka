@@ -105,8 +105,8 @@ export const launchFields: LaunchFieldMeta[] = [
   },
   {
     key: 'hidePipelineBanner',
-    label: 'Hide compilation progress',
-    description: 'Hides the progress bar. Compilation continues in the background.',
+    label: 'Hide shader progress',
+    description: 'Hide the progress bar while shaders and pipelines are prepared.',
     control: 'toggle',
   },
   {

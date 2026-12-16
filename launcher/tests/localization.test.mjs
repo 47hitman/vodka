@@ -337,6 +337,25 @@ test('the Play page keeps preparation results and cancellation available while t
   assert.doesNotMatch(state.renderPlay(), /QUICK|play-facts/)
 })
 
+test('shader progress toggle and drawer messages are translated in all 13 locales', async () => {
+  const field = launchFields.find(field => field.key === 'hidePipelineBanner')
+  assert.equal(field.control, 'toggle')
+  assert.equal(field.label, 'Hide shader progress')
+  assert.equal(field.description, 'Hide the progress bar while shaders and pipelines are prepared.')
+  assert.deepEqual([...languages].sort(), ['ar', 'de', 'es', 'fr', 'it', 'ja', 'ko', 'pl', 'pt-BR', 'ru', 'tr', 'zh-CN', 'zh-TW'])
+  const keys = [field.label, field.description, 'Preparing shaders', 'Translating shaders in compatibility mode', 'Finishing…']
+  for (const code of languages) {
+    const catalog = (await import('../src/locales/' + code + '.ts')).default
+    await setLanguage(code, null)
+    for (const key of keys) {
+      assert.ok(catalog[key]?.trim(), code + ' missing ' + key)
+      assert.notEqual(catalog[key], key, code + ' untranslated ' + key)
+      assert.equal(t(key), catalog[key], code + ' ' + key)
+    }
+  }
+  await setLanguage('en', null)
+})
+
 test('the Prepare drawer localizes memory limits separately from progress and clears them between runs', async () => {
   const names = ['resetLiveMetrics', 'ingestLogMetrics', 'updateShaderDrawer']
   const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
@@ -354,7 +373,7 @@ test('the Prepare drawer localizes memory limits separately from progress and cl
     assert.equal(notice.textContent, t('Windows is near its commit limit. Worker limit reduced to {0}.', 2), code)
     log('COMPILE_LIMIT ram 1')
     assert.equal(notice.textContent, t('Available RAM is low. Worker limit reduced to {0}.', 1), code)
-    assert.equal(progress.textContent, t('Translating shaders'), code)
+    assert.equal(progress.textContent, t('Preparing shaders'), code)
     assert.equal(elements['shader-c-translated'].textContent, t('{0} / {1}', (2).toLocaleString(code), (5).toLocaleString(code)), code)
     assert.equal(percent.textContent, '40%')
     log('COMPILE_LIMIT none 0')
