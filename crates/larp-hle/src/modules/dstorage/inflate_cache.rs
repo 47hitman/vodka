@@ -2,6 +2,7 @@
 //! repeatedly request the same compressed blocks, even when the file data is
 //! already in the OS cache. BCPack uses the separate persistent store.
 use super::{HRESULT, MEMORY_SOURCE, Request, Scratch, SourceBytes, ZLIB};
+use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -43,7 +44,7 @@ impl Shard {
 
     // Second chance for frequently zoomed assets. A scan of unrelated world
     // data should evict cold entries first. One order entry per live key.
-    fn insert(&mut self, key: Key, value: Arc<Vec<u8>>, budget: usize) {
+    fn insert(&mut self, key: Key, value: Arc<Vec<u8>>, budget: usize, retired: &mut Vec<Arc<Vec<u8>>>) {
         let cost = value.capacity();
         if cost > budget || self.data.contains_key(&key) {
             return;
@@ -60,12 +61,52 @@ impl Shard {
             }
             if let Some((old, _)) = self.data.remove(&old) {
                 self.used -= old.capacity();
+                // If reserving the retirement list failed, fall back to the
+                // original eviction without growing the list under the lock.
+                if retired.len() < retired.capacity() {
+                    retired.push(old);
+                }
             }
         }
         self.order.push_back(key);
         self.used += cost;
         self.data.insert(key, (value, false));
     }
+}
+
+thread_local! {
+    static RETIRED: RefCell<Vec<Arc<Vec<u8>>>> = const { RefCell::new(Vec::new()) };
+}
+
+// Reserve before locking. At most one full shard can be retired per insert.
+// The caller retains the new value even if a concurrent miss won the race.
+fn insert_and_collect(
+    bucket: &Mutex<Shard>,
+    key: Key,
+    decoded: &Arc<Vec<u8>>,
+    limit: usize,
+    retired: &mut Vec<Arc<Vec<u8>>>,
+) {
+    debug_assert!(retired.is_empty());
+    let _ = retired.try_reserve_exact(MAX_ENTRIES);
+    bucket.lock().unwrap_or_else(|e| e.into_inner()).insert(key, decoded.clone(), limit, retired);
+}
+
+fn allocate_output(
+    request: &Request,
+    mut reserve: impl FnMut(&mut Vec<u8>, usize) -> Result<(), std::collections::TryReserveError>,
+    release: impl FnOnce(),
+) -> Result<Vec<u8>, HRESULT> {
+    let size = request.destination_size as usize;
+    let mut data = Vec::new();
+    if reserve(&mut data, size).is_err() {
+        release();
+        reserve(&mut data, size).map_err(|_| {
+            super::fail(request, super::E_OUTOFMEMORY, "allocating zlib output")
+        })?;
+    }
+    data.resize(size, 0);
+    Ok(data)
 }
 
 fn budget_mb(ram: Option<u64>) -> usize {
@@ -234,7 +275,7 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry<'_>,
     // successful results, and never remember uninitialised destination tails.
     Some((|| {
         let compressed = super::unpacked_source(request, 0)?;
-        let mut data = vec![0; size as usize];
+        let mut data = allocate_output(request, Vec::try_reserve_exact, release_decoded)?;
         // #820/#827: a decoder may have written part of a block when it
         // fails, with no reliable byte count. Keep the same source alive
         // through recovery and any final replay inside into_destination.
@@ -244,10 +285,10 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry<'_>,
         data.truncate(n);
 
         let decoded = Arc::new(data);
-        bucket
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, decoded.clone(), limit);
+        RETIRED.with_borrow_mut(|retired| {
+            insert_and_collect(bucket, key, &decoded, limit, retired);
+            retired.clear();
+        });
         Ok(Entry::Decoded(decoded))
     })())
 }
@@ -610,6 +651,84 @@ pub(super) mod tests {
         }
     }
     #[test]
+    fn allocation_releases_once_and_retries_once_or_returns_oom() {
+        let (request, _) = memory_request(b"test", 4096);
+        for fail_again in [false, true] {
+            let mut attempts = 0;
+            let releases = std::cell::Cell::new(0);
+            let result = allocate_output(&request, |data, size| {
+                assert_eq!(releases.get(), attempts);
+                attempts += 1;
+                let fail = attempts == 1 || fail_again;
+                data.try_reserve_exact(if fail { usize::MAX } else { size })
+            }, || releases.set(releases.get() + 1));
+            assert_eq!((attempts, releases.get()), (2, 1));
+            if fail_again {
+                assert_eq!(result.unwrap_err(), super::super::E_OUTOFMEMORY);
+            } else {
+                assert_eq!(result.unwrap(), vec![0; 4096]);
+            }
+        }
+        let data = allocate_output(&request, Vec::try_reserve_exact, || panic!("unneeded release")).unwrap();
+        assert_eq!(data, vec![0; 4096]);
+    }
+
+    #[test]
+    fn full_referenced_sweep_releases_last_arcs_after_unlock_and_charges_capacity() {
+        let bucket = Mutex::new(Shard::default());
+        let mut retired = Vec::new();
+        let mut weak = Vec::new();
+        let budget = MAX_ENTRIES * 8;
+        for i in 0..MAX_ENTRIES as u64 {
+            let value = Arc::new(vec![3; 8]);
+            weak.push(Arc::downgrade(&value));
+            insert_and_collect(&bucket, key(i), &value, budget, &mut retired);
+            bucket.lock().unwrap().get(&key(i)).unwrap();
+        }
+        let active = weak[1].upgrade().unwrap();
+        let mut bytes = Vec::with_capacity(budget);
+        bytes.push(7);
+        let decoded = Arc::new(bytes);
+        insert_and_collect(&bucket, key(9000), &decoded, budget, &mut retired);
+        assert_eq!(retired.len(), MAX_ENTRIES);
+        assert_eq!(Arc::strong_count(&retired[0]), 1);
+        assert!(weak.iter().all(|w| w.upgrade().is_some()));
+        {
+            let shard = bucket.try_lock().expect("shard unlocked before releasing evictions");
+            assert_eq!((shard.used, shard.order.len(), shard.data.len()), (budget, 1, 1));
+        }
+        retired.clear();
+        assert!(weak[0].upgrade().is_none());
+        assert_eq!(Arc::strong_count(&active), 1);
+        assert_eq!(active.as_slice(), &[3; 8]);
+        drop(active);
+        assert!(weak.iter().all(|w| w.upgrade().is_none()));
+        // A duplicate cannot evict the winner, even with a full budget.
+        insert_and_collect(&bucket, key(9000), &Arc::new(vec![9; 8]), budget, &mut retired);
+        assert!(retired.is_empty());
+        assert!(Arc::ptr_eq(&bucket.lock().unwrap().get(&key(9000)).unwrap(), &decoded));
+    }
+
+    #[test]
+    fn racing_decodes_publish_only_one_value() {
+        let bucket = Mutex::new(Shard::default());
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for i in 0..4 {
+                let (bucket, start) = (&bucket, &start);
+                scope.spawn(move || {
+                    let value = Arc::new(vec![i; 8]);
+                    start.wait();
+                    insert_and_collect(bucket, key(0), &value, 8, &mut Vec::new());
+                    assert_eq!(value.as_slice(), &[i; 8]);
+                });
+            }
+        });
+        let shard = bucket.lock().unwrap();
+        assert_eq!((shard.used, shard.order.len(), shard.data.len()), (8, 1, 1));
+    }
+
+    #[test]
     fn pressure_releases_cache_ownership_but_keeps_active_copies() {
         // Clearing the process-wide cache must not race the cache hit tests.
         const CHILD: &str = "LARP_TEST_DSTORAGE_PRESSURE";
@@ -630,8 +749,8 @@ pub(super) mod tests {
 
         let bucket = shard(&key(0));
         let mut cache = bucket.lock().unwrap();
-        cache.insert(key(0), Arc::new(vec![7; 8]), 16);
-        cache.insert(key(1), Arc::new(vec![9; 8]), 16);
+        cache.insert(key(0), Arc::new(vec![7; 8]), 16, &mut Vec::new());
+        cache.insert(key(1), Arc::new(vec![9; 8]), 16, &mut Vec::new());
         let active = cache.get(&key(0)).unwrap();
         let idle = Arc::downgrade(&cache.get(&key(1)).unwrap());
         drop(cache);
@@ -642,7 +761,7 @@ pub(super) mod tests {
         assert_eq!(active.as_slice(), &[7; 8]);
         let mut cache = bucket.lock().unwrap();
         assert_eq!((cache.used, cache.order.len(), cache.data.len()), (0, 0, 0));
-        cache.insert(key(0), Arc::new(vec![3; 8]), 8);
+        cache.insert(key(0), Arc::new(vec![3; 8]), 8, &mut Vec::new());
         assert_eq!(cache.get(&key(0)).unwrap().as_slice(), &[3; 8]);
     }
 
@@ -650,14 +769,14 @@ pub(super) mod tests {
     fn clock_keeps_hot_entries_and_active_copies_survive_eviction() {
         let mut cache = Shard::default();
         for i in 0..2 {
-            cache.insert(key(i), Arc::new(vec![i as u8; 8]), 16);
+            cache.insert(key(i), Arc::new(vec![i as u8; 8]), 16, &mut Vec::new());
         }
         let hold = cache.get(&key(0)).unwrap();
-        cache.insert(key(2), Arc::new(vec![2; 8]), 16);
+        cache.insert(key(2), Arc::new(vec![2; 8]), 16, &mut Vec::new());
         assert!(cache.get(&key(1)).is_none());
         assert!(cache.get(&key(0)).is_some());
         for i in 3..9 {
-            cache.insert(key(i), Arc::new(vec![i as u8; 8]), 16);
+            cache.insert(key(i), Arc::new(vec![i as u8; 8]), 16, &mut Vec::new());
         }
         assert_eq!(hold.as_slice(), &[0; 8]);
         assert_eq!(cache.used, 16);
@@ -666,12 +785,12 @@ pub(super) mod tests {
     fn concurrent_misses_cannot_double_charge_or_override_a_value() {
         let mut cache = Shard::default();
         for _ in 0..4 {
-            cache.insert(key(1), Arc::new(vec![3; 8]), 8);
+            cache.insert(key(1), Arc::new(vec![3; 8]), 8, &mut Vec::new());
         }
         assert_eq!((cache.used, cache.order.len()), (8, 1));
         assert!(cache.get(&key(2)).is_none());
         assert!(cache.get(&Key { size: 7, ..key(1) }).is_none());
-        cache.insert(key(3), Arc::new(vec![0; 9]), 8);
+        cache.insert(key(3), Arc::new(vec![0; 9]), 8, &mut Vec::new());
         assert!(cache.get(&key(1)).is_some());
         assert_eq!(budget_mb(Some(8)), 0);
     }
