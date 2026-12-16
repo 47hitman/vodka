@@ -89,7 +89,9 @@ test('badges follow the selected profile, default output size and experimental p
 // Run the real hint, meter and preset writer with the same host boundaries as Play.
 const view = modules.find(file => file.fileName === 'vram-fit.ts')
 const preset = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'applyPreset')
-const script = launcherScript([...view.statements.filter(node => !ts.isImportDeclaration(node)), preset]
+const profileHandlers = statements.filter(node => ts.isFunctionDeclaration(node) &&
+  ['profileEditBlocked', 'editProfile', 'profileError', 'isBusyProcess'].includes(node.name?.text))
+const script = launcherScript([...view.statements.filter(node => !ts.isImportDeclaration(node)), preset, ...profileHandlers]
   .map(node => node.getText().replace(/^export /, '')).join('\n'))
 
 function fixture(storage = new Map()) {
@@ -267,5 +269,37 @@ test('VRAM labels and all structured reasons are translated across the 13 catalo
       assert.ok(catalog[key]?.trim(), file + ' ' + key)
       assert.deepEqual(catalog[key].match(/\{\d+\}/g)?.sort(), key.match(/\{\d+\}/g)?.sort())
     }
+  }
+})
+
+test('profile operations refresh fit and drop Trim Undo even for identical settings', async () => {
+  for (const kind of ['select', 'create', 'import', 'delete']) {
+    const app = fixture()
+    app.handleFitAction('trim-fit')
+    assert.match(app.renderFitHint(), /undo-fit/)
+    const next = { ...structuredClone(app.config), activeProfile: kind === 'delete' ? 'Default' : 'New' }
+    const values = { ...app.values }
+    const calls = []
+    Object.assign(app, {
+      boot: {}, settingsRequest: 7, settingsLoaded: false,
+      updateChrome() {}, el() {}, document: { querySelectorAll: () => [] },
+      flushPendingWrites: async () => { calls.push('flush') },
+      invoke: async command => { calls.push(command); return [next, values] },
+      setNotice(message) { assert.equal(message, undefined) },
+      renderPane() {
+        calls.push('render')
+        app.bar = app.renderFitBar(app.currentFit())
+        app.hint = app.renderFitHint()
+      },
+    })
+    await app.editProfile({ kind, name: 'New' })
+    assert.deepEqual(calls, ['flush', 'edit_profile', 'render'])
+    assert.equal(app.settingsRequest, 8)
+    assert.equal(app.config, next)
+    assert.equal(app.values, values)
+    assert.match(app.bar, /Approx. VRAM fit/)
+    assert.doesNotMatch(app.hint, /undo-fit/)
+    app.handleFitAction('undo-fit')
+    assert.equal(app.writes.length, 1)
   }
 })

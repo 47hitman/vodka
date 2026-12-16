@@ -368,7 +368,7 @@ test('the Play page keeps preparation results and cancellation available while t
   const state = {
     tx: esc, icons: {}, renderFactsBarInner: () => '', renderFirstRunSetup: () => 'SETUP',
     showFirstRun: () => !state.ready || state.firstRunPending,
-    renderQuickGraphicsInner: () => 'QUICK',
+    renderQuickGraphicsInner: () => 'QUICK', renderProfileSelect: id => '<select id="' + id + '"></select>',
   }
   const bar = statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'actionbar')
   runInNewContext(launcherScript(render.getText() + '\n' + bar.getText()), state)
@@ -378,6 +378,8 @@ test('the Play page keeps preparation results and cancellation available while t
     assert.equal(pathsReady('shaders', paths), true)
     state.ready = pathsReady('play', paths)
     const html = state.renderPlay()
+    assert.match(html, /id="play-profile"/)
+    assert.match(html, /data-action="manage-profiles"/)
     assert.equal(html.includes('SETUP'), !state.ready)
     assert.equal(html.includes('QUICK'), state.ready)
     const footer = state.actionbar()
@@ -1098,6 +1100,42 @@ test('updater lines without a version are translated whole, never as a file name
       assert.ok(catalog[message]?.trim(), code + ' has no translation for: ' + message)
       assert.equal(backendText(message), catalog[message], code)
     }
+  }
+  await setLanguage('en', null)
+})
+
+test('profile labels, dialogs and errors use all 13 catalogs and keep stable option values', async () => {
+  const names = ['renderProfileSelect', 'renderProfileControls', 'profileLabel', 'profileError']
+  const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name.text))
+  const state = {
+    config: { activeProfile: 'Default', profiles: { 'Profile 1': {}, 'A <B> & "C"': {} } },
+    esc, t, tx: (...args) => esc(t(...args)), icons: {},
+  }
+  runInNewContext(launcherScript(handlers.map(node => node.getText()).join('\n')), state)
+  const source = read('../src/profiles.ts')
+  const keys = [...source.matchAll(/\btx?\('([^']+)'/g)].map(match => match[1])
+  keys.push('Manage profiles', 'Choose the settings to use next time you play.')
+  assert.equal(languages.length, 13)
+  for (const code of ['en', ...languages]) {
+    await setLanguage(code, null)
+    if (code !== 'en') {
+      for (const key of keys) assert.notEqual(t(key), key, code + ' ' + key)
+    }
+    const play = state.renderProfileSelect('play-profile')
+    const settings = state.renderProfileControls()
+    for (const html of [play, settings]) {
+      assert.ok(html.includes('value="Default" selected>' + esc(t('Default')) + '</option>'))
+      assert.ok(html.includes('value="Profile 1">' + esc(t('Profile {0}', 1)) + '</option>'))
+      assert.ok(html.includes('value="">' + esc(t('New profile')) + '</option>'))
+      assert.ok(html.includes(esc('A <B> & "C"')))
+      assert.doesNotMatch(html, /<B>/)
+    }
+    for (const action of ['Import', 'Export', 'Rename', 'Delete', 'Save']) {
+      assert.ok(settings.includes('aria-label="' + esc(t(action + ' profile')) + '"'))
+    }
+    assert.match(settings, /data-action="profile-delete"[^>]* disabled>/)
+    assert.match(settings, /data-action="profile-rename"[^>]* disabled>/)
+    assert.equal(state.profileError('invalid-profile'), t('Choose a valid profile JSON file up to 256 KiB.'))
   }
   await setLanguage('en', null)
 })

@@ -70,7 +70,7 @@ fn parse_value(def: &title::Setting, value: &str) -> Option<&'static str> {
         .map(|choice| choice.text)
 }
 
-fn parse(text: &str) -> Values {
+pub(crate) fn parse(text: &str) -> Values {
     let mut values = Values::new();
     for (key, value) in text
         .trim_start_matches('\u{feff}')
@@ -283,6 +283,15 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
         return Ok(bom.to_owned());
     }
     Ok(format!("{bom}{}{newline}", out.join(newline)))
+}
+
+pub(crate) fn apply_profile(text: &str, values: &Values) -> Result<String> {
+    let mut changes: Values = launcher_settings()
+        .filter(|def| !def.at_launch())
+        .map(|def| (def.key.to_owned(), DEFAULT.to_owned()))
+        .collect();
+    changes.extend(values.clone());
+    rewrite(text, &changes)
 }
 
 pub fn save(data_dir: &Path, changes: &Values) -> Result<Values> {

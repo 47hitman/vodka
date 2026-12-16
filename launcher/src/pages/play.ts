@@ -23,6 +23,7 @@ import {
 } from '../render'
 import { playWhenDone, shadersReady } from '../preparation'
 import { ShaderStats } from '../shaderStats'
+import { renderProfileSelect } from '../profiles'
 import { state } from '../state'
 import { type LogLine, type ProcessKind } from '../types'
 import { esc } from '../ui'
@@ -278,6 +279,17 @@ function renderPlay(): string {
           <div class="shader-counter"><dt>${tx('Elapsed')}</dt><dd id="shader-c-elapsed">00:00</dd></div>
         </dl>
       </div>
+
+      <section class="quick-card" aria-label="${tx('Settings profile')}">
+        <div class="section-head">
+          <label class="section-title" for="play-profile">${tx('Settings profile')}</label>
+          <button type="button" class="link-btn" data-action="manage-profiles">${tx('Manage profiles')}${icons.arrowRight}</button>
+        </div>
+        <div class="quick-item">
+          <small class="quick-copy quick-hint">${tx('Choose the settings to use next time you play.')}</small>
+          <div class="quick-pair">${renderProfileSelect('play-profile')}</div>
+        </div>
+      </section>
 
       ${!setup ? `<section class="quick-card" aria-label="${tx('Quick graphics settings')}">
         <div class="section-head">
