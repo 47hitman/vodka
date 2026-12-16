@@ -341,9 +341,10 @@ thread_local! {
 /// (`LARP_PROMOTE_BINDINGS`, default ON; `0`/`off`/`false` disables all
 /// promoted CBVs, SRVs, table SRVs, samplers, table UAVs, and packed shifts).
 pub fn promote_bindings_enabled() -> bool {
-    if PROMOTE_CBVS_DISABLED.with(|c| c.get()) {
-        return false;
-    }
+    !PROMOTE_CBVS_DISABLED.with(|c| c.get()) && global_promote_bindings_enabled()
+}
+
+pub(super) fn global_promote_bindings_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| env_switch_on("LARP_PROMOTE_BINDINGS"))
 }
@@ -3051,6 +3052,7 @@ static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// the AMD-only forms below are on then. From larpcity/larp's AMD builds.
 pub fn set_host_amd(on: bool) {
     HOST_IS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);
+    super::key::settings_changed();
 }
 
 /// Whether [`set_host_amd`] said the host GPU is AMD's.
@@ -3065,6 +3067,7 @@ static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool
 /// (`LARP_KILLS_GO_ON`).
 pub fn set_host_rdna2(on: bool) {
     HOST_RDNA2.store(on, std::sync::atomic::Ordering::Relaxed);
+    super::key::settings_changed();
 }
 
 /// Whether [`set_host_rdna2`] said the host GPU is an RDNA 2 card.
@@ -3114,6 +3117,7 @@ pub fn heap_first_lane_enabled() -> bool {
 /// float forms ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4 / foxhound).
 pub fn set_host_nvidia(on: bool) {
     HOST_NVIDIA.store(on, std::sync::atomic::Ordering::Relaxed);
+    super::key::settings_changed();
 }
 
 /// Whether the host GPU is NVIDIA's ([`set_host_nvidia`]).
@@ -3196,6 +3200,7 @@ thread_local! {
 /// code stays inside 32-lane halves run in waves of 32 instead of being refused.
 pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
+    super::key::settings_changed();
 }
 
 /// The host GPU's `WaveLaneCountMax` (`0` when unknown).

@@ -317,6 +317,7 @@ pub(crate) static MISMATCHED: AtomicU64 = AtomicU64::new(0);
 type Entries = HashMap<[u8; 16], [u8; 16]>;
 
 struct Loaded {
+    generation: u64,
     mode: Mode,
     path: PathBuf,
     identity: [u8; IDENTITY],
@@ -355,8 +356,15 @@ pub(crate) fn load() {
         return;
     };
     let began = std::time::Instant::now();
+    if crate::host::host().is_none() || !crate::shader_cache::check_warm_index() {
+        return;
+    }
+    let generation = larp_shader::emit::settings_generation();
     let Some(identity) = identity_now(dir) else { return };
     let (loaded, found) = load_from(dir, identity, mode);
+    if generation != loaded.generation || !crate::shader_cache::check_warm_index() {
+        return;
+    }
     let count = state(&loaded).entries.len();
     if MANIFEST.set(loaded).is_err() {
         return;
@@ -407,17 +415,31 @@ fn load_from(dir: &Path, identity: [u8; IDENTITY], mode: Mode) -> (Loaded, &'sta
         Err(reason) => (Entries::new(), reason),
     };
     let state = Mutex::new(State { entries, dirty: false });
-    (Loaded { mode, path, identity, state, trimmed: Once::new() }, found)
+    let loaded = Loaded {
+        generation: larp_shader::emit::settings_generation(),
+        mode,
+        path,
+        identity,
+        state,
+        trimmed: Once::new(),
+    };
+    (loaded, found)
+}
+
+fn active() -> Option<&'static Loaded> {
+    MANIFEST.get().filter(|loaded| {
+        loaded.generation == larp_shader::emit::settings_generation() && crate::shader_cache::warm_index_allowed()
+    })
 }
 
 /// The mode of a loaded manifest; [`Mode::Off`] without one.
 pub(crate) fn mode() -> Mode {
-    MANIFEST.get().map_or(Mode::Off, |loaded| loaded.mode)
+    active().map_or(Mode::Off, |loaded| loaded.mode)
 }
 
 /// The blob's name the manifest has for the title pipeline with `key`.
 pub(crate) fn expected(key: &str) -> Option<String> {
-    let loaded = MANIFEST.get()?;
+    let loaded = active()?;
     let key = hex16(key)?;
     let name = *state(loaded).entries.get(&key)?;
     Some(to_hex(&name))
@@ -430,7 +452,7 @@ pub(crate) fn expected(key: &str) -> Option<String> {
 /// kept either, and drops the key's entry: a later run never reads that blob,
 /// and would pass the pipeline over for an older one of another name.
 pub(crate) fn note(key: &str, name: Option<String>, run_own: bool) {
-    let Some(loaded) = MANIFEST.get() else { return };
+    let Some(loaded) = active() else { return };
     let mut state = state(loaded);
     if described_into(&mut state.entries, key, name.as_deref(), run_own) {
         state.dirty = true;
@@ -453,7 +475,7 @@ fn note_into(entries: &mut Entries, key: &str, name: &str) -> bool {
 
 /// Drops the entry of the title pipeline with `key`.
 pub(crate) fn forget(key: &str) {
-    let (Some(loaded), Some(key)) = (MANIFEST.get(), hex16(key)) else { return };
+    let (Some(loaded), Some(key)) = (active(), hex16(key)) else { return };
     let mut state = state(loaded);
     if state.entries.remove(&key).is_some() {
         state.dirty = true;
@@ -481,14 +503,14 @@ pub(crate) fn verified(key: &str, expected: &str, actual: Option<&str>) -> bool 
 /// An executable change can rebuild the manifest entirely from existing
 /// blobs. Neither new blob writes nor new title creations are required.
 pub(super) fn waiting() -> bool {
-    MANIFEST.get().is_some_and(|loaded| state(loaded).dirty)
+    active().is_some_and(|loaded| state(loaded).dirty)
 }
 
 /// Writes the manifest if it changed (`blobs::save_created`): the number of
 /// entries written, `None` without a manifest or a change. A failed write
 /// is tried again at the next save.
 pub(crate) fn flush() -> Option<io::Result<usize>> {
-    flush_loaded(MANIFEST.get()?)
+    flush_loaded(active()?)
 }
 
 fn flush_loaded(loaded: &Loaded) -> Option<io::Result<usize>> {
@@ -745,38 +767,12 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 
 /// The settings a translation runs with, matching `crate::shader_cache::build`.
 fn translation_settings() -> [u8; 32] {
-    translation_settings_for(larp_shader::emit::host_float_bits())
+    crate::shader_cache::translation_settings()
 }
 
-fn translation_settings_for(float_bits: u32) -> [u8; 32] {
-    let mut hash = blake3::Hasher::new();
-    hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
-    crate::descriptor::host::probe_view_limit();
-    hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
-    hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
-    hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
-    hash.update(&larp_shader::emit::host_max_wave().to_le_bytes());
-    hash.update(&float_bits.to_le_bytes());
-    crate::shader_cache::hash_amd_settings(&mut hash);
-    hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
-    hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
-    hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
-    for name in larp_shader::SWITCHES {
-        hash.update(&(name.len() as u64).to_le_bytes());
-        hash.update(name.as_bytes());
-        match std::env::var_os(name) {
-            Some(value) => {
-                let value = value.as_encoded_bytes();
-                hash.update(&[1]);
-                hash.update(&(value.len() as u64).to_le_bytes());
-                hash.update(value);
-            }
-            None => {
-                hash.update(&[0]);
-            }
-        }
-    }
-    *hash.finalize().as_bytes()
+#[cfg(test)]
+fn translation_settings_for(settings: &larp_shader::emit::EffectiveSettings) -> [u8; 32] {
+    larp_shader::emit::settings_hash(settings)
 }
 
 fn exe_hash() -> io::Result<[u8; 32]> {
@@ -836,8 +832,7 @@ fn module_bytes(path: &Path) -> std::io::Result<[u8; 32]> {
 fn affects_blobs(key: &OsStr) -> bool {
     let key = key.to_string_lossy().to_ascii_uppercase();
     (key.starts_with("LARP_") || key.starts_with("VKD3D_"))
-        // translation_settings_for already hashes the selected pass mask.
-        // For example, RX 9070 auto and an explicit "on" emit the same DXIL.
+        // Shared translation settings include the override and the selected mask.
         && key != "LARP_AMD_FAST_FP"
         && !RUNTIME_ONLY.contains(&key.as_str())
         && !RUNTIME_ONLY_PREFIXES.iter().any(|prefix| key.starts_with(prefix))
@@ -895,9 +890,15 @@ mod tests {
 
     #[test]
     fn a_host_float_mode_changes_the_translation_identity() {
-        assert_ne!(translation_settings_for(0), translation_settings_for(1));
-        assert_ne!(translation_settings_for(1), translation_settings_for(0b111));
-        assert_eq!(translation_settings_for(0b101), translation_settings_for(0b101));
+        let settings = larp_shader::emit::effective_settings();
+        let with_bits = |bits| {
+            let mut copy = settings.clone();
+            copy.float_bits = bits;
+            translation_settings_for(&copy)
+        };
+        assert_ne!(with_bits(0), with_bits(1));
+        assert_ne!(with_bits(1), with_bits(0b111));
+        assert_eq!(with_bits(0b101), with_bits(0b101));
     }
 
     #[test]

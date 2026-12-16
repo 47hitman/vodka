@@ -570,7 +570,9 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
         Ok((counts, start.elapsed().saturating_sub(blocked + history)))
     })?;
 
+    let canaries = drain_canaries(larp_gpu::shader_cache::finish_canaries);
     if total == 0 {
+        canaries?;
         println!("prepared     0/0 shaders (no shader containers found)");
         return Ok(());
     }
@@ -620,7 +622,14 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     if let Some(journal) = journal {
         journal.finish()?;
     }
+    canaries?;
     cache_result
+}
+
+fn drain_canaries(finish: impl FnOnce() -> Result<usize, String>) -> Result<()> {
+    let completed = finish().map_err(anyhow::Error::msg)?;
+    println!("canaries     {completed} checked");
+    Ok(())
 }
 
 fn check_cache_writes(failures: u64) -> Result<()> {
@@ -636,6 +645,14 @@ fn check_cache_writes(failures: u64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finite_canary_drain_accepts_short_runs_and_propagates_failure() {
+        for n in [0, 1, 7, 8] {
+            drain_canaries(|| Ok(n)).unwrap();
+        }
+        assert!(drain_canaries(|| Err("incomplete".into())).is_err());
+    }
 
     #[test]
     fn fast_requires_hardware_settings_without_creating_a_pipeline_device() {

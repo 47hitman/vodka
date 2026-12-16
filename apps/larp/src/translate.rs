@@ -931,6 +931,7 @@ fn worker_threads(
 
 mod discovery;
 mod journal;
+pub(crate) mod digests;
 mod prepare;
 pub(crate) use journal::{activate_startup_journal, install_startup_journal};
 pub use prepare::{PrepareMode, prepare_shaders};

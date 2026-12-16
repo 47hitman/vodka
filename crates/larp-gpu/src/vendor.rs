@@ -65,7 +65,81 @@ impl GpuFamily {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TranslatorPolicy {
+    pub wine: bool,
+    pub join_edges: bool,
+    pub loop_exit: bool,
+    pub uniform_first_lane: bool,
+    pub kill_exclusions: &'static [u64],
+    pub promoted_cbv_shift: bool,
+}
+
+impl TranslatorPolicy {
+    fn resolve(wine: bool, read: impl Fn(&str) -> Result<String, VarError>) -> Self {
+        let enabled = |name| read(name).is_ok_and(|v| v.trim() == "1");
+        Self {
+            wine,
+            join_edges: enabled("LARP_JOIN_EDGES"),
+            loop_exit: enabled("LARP_LOOP_EXIT"),
+            uniform_first_lane: enabled("LARP_UNIFORM_FIRST_LANE"),
+            kill_exclusions: &[],
+            promoted_cbv_shift: read("LARP_PROMOTED_CBV_SHIFT")
+                .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TranslationProfile {
+    Nvidia,
+    Amd,
+    AmdRdna2,
+    AmdRdna4,
+    AmdWine,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TranslationFixture {
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub wine: bool,
+    pub max_wave: u32,
+    pub null_slot: u32,
+}
+
+impl TranslationProfile {
+    pub const ALL: [Self; 5] = [Self::Nvidia, Self::Amd, Self::AmdRdna2, Self::AmdRdna4, Self::AmdWine];
+
+    pub fn name(self) -> &'static str {
+        emit::key::PROFILES[self as usize]
+    }
+
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.name() == name)
+    }
+
+    pub fn fixture(self) -> TranslationFixture {
+        let (vendor_id, device_id, max_wave) = match self {
+            Self::Nvidia => (NVIDIA, 0x2484, 32),
+            Self::Amd | Self::AmdWine => (AMD, 0x744c, 64),
+            Self::AmdRdna2 => (AMD, 0x73df, 64),
+            Self::AmdRdna4 => (AMD, 0x7550, 64),
+        };
+        TranslationFixture {
+            vendor_id,
+            device_id,
+            wine: self == Self::AmdWine,
+            max_wave,
+            null_slot: 999_999,
+        }
+    }
+}
+
 pub(crate) struct HostPolicy {
+    pub translator: TranslatorPolicy,
+    pub translation_supported: bool,
     pub vendor: Vendor,
     pub device_id: u32,
     pub family: GpuFamily,
@@ -123,6 +197,12 @@ impl HostPolicy {
         };
         let setting = |key: &str| read(key).ok();
         Self {
+            translator: TranslatorPolicy::resolve(wine, &read),
+            translation_supported: match vendor {
+                Vendor::Nvidia => name.split_ascii_whitespace().any(|s| s.eq_ignore_ascii_case("RTX")),
+                Vendor::Amd => matches!(family, GpuFamily::Rdna2 | GpuFamily::Rdna3 | GpuFamily::Rdna4),
+                _ => false,
+            },
             vendor,
             device_id,
             family,
@@ -246,6 +326,64 @@ pub(crate) fn driver_labels(vendor: u32, version: Option<u64>) -> (String, Optio
 }
 
 static HOST: OnceLock<HostPolicy> = OnceLock::new();
+static STAND_IN: OnceLock<TranslationProfile> = OnceLock::new();
+static PUBLICATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn selected() -> bool {
+    HOST.get().is_some()
+}
+
+fn publish_translator_facts(policy: &HostPolicy, wave: Option<u32>, null_slot: Option<u32>) {
+    emit::set_host_nvidia(policy.vendor == Vendor::Nvidia);
+    emit::set_host_amd(policy.vendor == Vendor::Amd);
+    emit::set_host_rdna2(policy.family == GpuFamily::Rdna2);
+    let rx_9000 = emit::set_host_rx_9000(policy.vendor.id(), policy.device_id);
+    debug_assert_eq!(rx_9000, policy.family == GpuFamily::Rdna4);
+    if let Some(max) = wave {
+        emit::set_host_max_wave(max);
+    }
+    let TranslatorPolicy {
+        wine,
+        join_edges,
+        loop_exit,
+        uniform_first_lane,
+        kill_exclusions,
+        promoted_cbv_shift,
+    } = policy.translator;
+    emit::set_translator_facts(emit::TranslatorFacts {
+        wine,
+        join_edges,
+        loop_exit,
+        uniform_first_lane,
+        kill_exclusions,
+        promoted_cbv_shift,
+    });
+    if let Some(slot) = null_slot {
+        crate::descriptor::translate_as_host(slot);
+    }
+}
+
+/// Device-free measurement only. Each fixture owns a fresh process.
+pub fn stand_in_for(profile: TranslationProfile) -> Result<(), &'static str> {
+    let _guard = PUBLICATION.lock().unwrap();
+    if selected() || crate::shader_cache::offline_warp() || std::env::var_os("LARP_WARP").is_some() {
+        return Err("a hardware or software adapter was already requested");
+    }
+    STAND_IN
+        .set(profile)
+        .map_err(|_| "a translation fixture is already active")?;
+    let f = profile.fixture();
+    let policy = HostPolicy::detect(
+        Vendor::from(f.vendor_id),
+        f.device_id,
+        "",
+        f.wine,
+        || None,
+        |k| std::env::var(k),
+    );
+    publish_translator_facts(&policy, Some(f.max_wave), Some(f.null_slot));
+    Ok(())
+}
 
 /// Pre-device probes and offline WARP must not initialize or lock in a real host.
 pub(crate) fn policy() -> &'static HostPolicy {
@@ -264,19 +402,14 @@ pub(crate) fn init(
     wave: Option<u32>,
     umd: impl FnOnce() -> Option<u64>,
 ) -> &'static HostPolicy {
+    let _guard = PUBLICATION.lock().unwrap();
+    assert!(STAND_IN.get().is_none(), "measurement fixtures cannot select a device");
     HOST.get_or_init(|| {
         let vendor = Vendor::from(vendor_id);
         let mut policy = HostPolicy::detect(vendor, device_id, name, crate::host::on_wine(), umd, |key| {
             std::env::var(key)
         });
-        emit::set_host_nvidia(vendor == Vendor::Nvidia);
-        emit::set_host_amd(vendor == Vendor::Amd);
-        emit::set_host_rdna2(policy.family == GpuFamily::Rdna2);
-        let rx_9000 = emit::set_host_rx_9000(vendor_id, device_id);
-        debug_assert_eq!(rx_9000, policy.family == GpuFamily::Rdna4);
-        if let Some(max) = wave {
-            emit::set_host_max_wave(max);
-        }
+        publish_translator_facts(&policy, wave, None);
         policy.bvh_fences = emit::bvh_fences_enabled();
         policy.log();
         policy
@@ -663,13 +796,127 @@ mod tests {
         assert!(!selected.bvh_fences);
     }
 
+    #[test]
+    fn translator_switches_are_dormant_and_strict() {
+        for value in ["0", " Off ", "false", "NO", "", "bad"] {
+            let facts = TranslatorPolicy::resolve(true, |_| Ok(value.into()));
+            assert!(!facts.join_edges && !facts.loop_exit && !facts.uniform_first_lane);
+            assert!(!facts.promoted_cbv_shift && facts.kill_exclusions.is_empty() && facts.wine);
+        }
+        for value in ["1", " On ", "true", "YES"] {
+            let facts = TranslatorPolicy::resolve(false, |_| Ok(value.into()));
+            assert!(facts.promoted_cbv_shift);
+            assert_eq!(facts.join_edges, value == "1");
+        }
+        assert_eq!(GpuFamily::detect(Vendor::Amd, 0x73f0, ""), GpuFamily::Rdna3);
+        assert_eq!(
+            TranslationProfile::ALL.map(TranslationProfile::name),
+            emit::key::PROFILES
+        );
+        assert!(TranslationProfile::parse("unknown").is_none());
+    }
+
+    #[test]
+    fn tool_and_runtime_publish_same_settings() {
+        const CHILD: &str = "TEST_TRANSLATION_FIXTURE";
+        if let Ok(name) = std::env::var(CHILD) {
+            let profile = TranslationProfile::parse(&name).unwrap();
+            let fixture = profile.fixture();
+            let early = emit::effective_settings();
+            assert!(!selected());
+            stand_in_for(profile).unwrap();
+            assert!(stand_in_for(profile).is_err());
+            assert!(!selected());
+            let simulated = emit::effective_settings();
+            assert_ne!(simulated, early);
+            assert_eq!((simulated.view_heap, simulated.view_title), (999_999, 606_782));
+            assert_eq!(simulated.facts.wine, fixture.wine);
+            assert_eq!(simulated.max_wave, fixture.max_wave);
+            assert_eq!(simulated.rdna2, profile == TranslationProfile::AmdRdna2);
+            assert_eq!(simulated.rx9000, profile == TranslationProfile::AmdRdna4);
+            let defaults = HostPolicy::defaults(
+                Vendor::from(fixture.vendor_id),
+                fixture.device_id,
+                "",
+                fixture.wine,
+                || None,
+            );
+            publish_translator_facts(&defaults, Some(0), Some(2_097_151));
+            let alternate = emit::effective_settings();
+            assert_eq!((alternate.view_title, alternate.max_wave), (1_703_934, 0));
+            publish_translator_facts(&defaults, Some(fixture.max_wave), None);
+            crate::descriptor::translate_as_host(fixture.null_slot);
+            assert_eq!(simulated, emit::effective_settings());
+            return;
+        }
+        for profile in TranslationProfile::ALL {
+            let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+            for name in larp_shader::SWITCHES
+                .iter()
+                .chain(emit::key::LATER_SWITCHES)
+                .chain(emit::key::EMULATION)
+            {
+                cmd.env_remove(name);
+            }
+            let result = cmd
+                .args(["--exact", "vendor::tests::tool_and_runtime_publish_same_settings"])
+                .env(CHILD, profile.name())
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(result.status.success() && stdout.contains("1 passed"), "{stdout}");
+        }
+    }
+
+    // Preserve line numbers, quoted strings and code following nested comments.
+    fn without_comments(source: &str) -> String {
+        let mut bytes = source.as_bytes().to_vec();
+        let (mut i, mut depth, mut string) = (0, 0, false);
+        while i < bytes.len() {
+            if string {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    string = false;
+                }
+            } else if bytes[i..].starts_with(b"/*") {
+                depth += 1;
+                bytes[i..i + 2].fill(b' ');
+                i += 2;
+                continue;
+            } else if depth > 0 {
+                if bytes[i..].starts_with(b"*/") {
+                    depth -= 1;
+                    bytes[i..i + 2].fill(b' ');
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] != b'\n' {
+                    bytes[i] = b' ';
+                }
+            } else if bytes[i..].starts_with(b"//") {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    bytes[i] = b' ';
+                    i += 1;
+                }
+                continue;
+            } else if bytes[i] == b'"' && !bytes[i..].starts_with(b"\"'") {
+                string = true;
+            }
+            i += 1;
+        }
+        String::from_utf8(bytes).unwrap()
+    }
+
     // Skip indented test bodies, resuming at the next item even when a test
     // appears in the middle of a production module.
     fn production_lines(source: &str) -> impl Iterator<Item = (usize, &str)> {
         let mut test_attr = false;
         let mut test_indent = None;
         source.lines().enumerate().filter_map(move |(i, line)| {
-            let code = line.split("//").next().unwrap().trim_end();
+            let code = line.trim_end();
             let trimmed = code.trim_start();
             let indent = code.len() - trimmed.len();
             if trimmed.is_empty() || test_indent.is_some_and(|start| indent > start) {
@@ -694,6 +941,7 @@ mod tests {
         exceptions: &mut Vec<(&str, &str)>,
     ) -> Option<(usize, &'a str)> {
         let mut previous = "";
+        let mut quoted = false;
         for (number, line) in production_lines(source) {
             if let Some(index) = exceptions.iter().position(|&pair| pair == (file, line)) {
                 exceptions.swap_remove(index);
@@ -703,24 +951,64 @@ mod tests {
             // Match identifiers across whitespace and line breaks, including
             // unqualified imports of the translator's host selectors.
             for word in line
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .split_inclusive('"')
+                .filter(|s| {
+                    let include = !quoted || s.contains("wine_get_version");
+                    if s.ends_with('"') {
+                        quoted = !quoted;
+                    }
+                    include
+                })
+                .flat_map(|s| s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_'))
                 .filter(|s| !s.is_empty())
             {
+                let value = word.split(['u', 'i']).next().unwrap().replace('_', "");
+                let number_id = if let Some(hex) = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")) {
+                    u32::from_str_radix(hex, 16)
+                } else {
+                    value.parse::<u32>()
+                };
                 let forbidden = matches!(
                     word,
-                    "host_amd" | "host_is_amd" | "host_nvidia" | "host_rdna2" | "host_is_rdna2" | "rdna2_device"
+                    "host_amd"
+                        | "host_is_amd"
+                        | "host_nvidia"
+                        | "host_rdna2"
+                        | "host_is_rdna2"
+                        | "rdna2_device"
+                        | "rx_9000_device"
+                        | "host_rx_9000"
+                        | "set_translator_facts"
+                        | "set_view_heap_limit"
+                        | "set_view_title_limit"
+                        | "on_wine"
+                        | "wine_get_version"
+                        | "GpuFamily"
+                        | "amd_switch"
+                        | "HOST_IS_AMD"
+                        | "HOST_NVIDIA"
+                        | "HOST_RDNA2"
+                        | "RX_9000"
+                        | "kills_go_on_default_for"
+                        | "driver_labels"
+                        | "TranslatorPolicy"
+                        | "publish_translator_facts"
+                        | "Rdna2"
+                        | "Rdna3"
+                        | "Rdna4"
+                        | "NvidiaBlackwell"
+                        | "Amd"
+                        | "Nvidia"
+                        | "Intel"
+                        | "AMD"
+                        | "NVIDIA"
+                        | "INTEL"
                 ) || word.starts_with("set_host_")
                     || matches!(
                         (previous, word),
-                        ("vendor", "AMD" | "NVIDIA" | "INTEL") | ("Vendor", "Amd" | "Nvidia" | "Intel")
+                        ("HostPolicy", "detect" | "defaults") | ("policy", "family" | "translator")
                     )
-                    || word
-                        .strip_prefix("0x")
-                        .or_else(|| word.strip_prefix("0X"))
-                        .is_some_and(|hex| {
-                            let digits = hex.split(['u', 'i']).next().unwrap().replace('_', "");
-                            matches!(u32::from_str_radix(&digits, 16), Ok(AMD | NVIDIA | INTEL))
-                        });
+                    || matches!(number_id, Ok(AMD | NVIDIA | INTEL | 0x73f0 | 0x7550 | 0x7590));
                 if forbidden {
                     return Some((number, word));
                 }
@@ -733,6 +1021,15 @@ mod tests {
     #[test]
     fn policy_lint_rejects_direct_vendor_checks() {
         for source in [
+            "4318u32",
+            "4_098",
+            "32_902",
+            "use crate::vendor::{self, AMD as X};",
+            "use crate::vendor::Vendor::{Other, Nvidia as Card};",
+            "use crate::vendor::GpuFamily as Family;",
+            "set_translator_facts(facts)",
+            "host::on_wine()",
+            "policy().translator.join_edges",
             "0x10de",
             "0X10DE",
             "0x10_Deu32",
@@ -766,21 +1063,232 @@ mod tests {
         use std::{fs, path::Path};
         // Each exact exception can occur only once.
         let mut exceptions = vec![
-            // v072_cache_compat pins the translation settings, manifest mirror,
-            // sampler LUID verification and replacement identity check.
-            ("shader_cache.rs", "if larp_shader::emit::host_is_amd() {"),
+            // Exact existing selector reads and publication sites.
+            ("host.rs", "crate::vendor::driver_labels(vendor, version)"),
+            ("aftermath.rs", "if crate::host::on_wine() {"),
             (
-                "shader_cache.rs",
-                "hash.update(&[larp_shader::emit::host_is_rdna2() as u8]);",
+                "allocators.rs",
+                "let after = retirement_limit(asked.as_deref(), crate::host::on_wine());",
             ),
             (
-                "shader_cache.rs",
-                "hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);",
+                "descriptor/host.rs",
+                "larp_shader::emit::set_view_heap_limit(views - 1);",
+            ),
+            ("descriptor/host.rs", "larp_shader::emit::set_view_title_limit(end);"),
+            ("descriptor.rs", "larp_shader::emit::set_view_heap_limit(null_slot);"),
+            (
+                "descriptor.rs",
+                "larp_shader::emit::set_view_title_limit(host::title_end(null_slot.saturating_add(1)));",
             ),
             (
-                "pipeline/manifest.rs",
-                "hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);",
+                "dlss/nr/runtime.rs",
+                "let card = card(Vendor::from(desc.VendorId), crate::host::on_wine(), &model)",
             ),
+            ("drivercache.rs", "if crate::host::on_wine() {"),
+            (
+                "host.rs",
+                "fn driver_labels(vendor: u32, version: Option<u64>) -> (String, Option<String>) {",
+            ),
+            ("host.rs", "let (umd, driver_source) = if on_wine() {"),
+            (
+                "host.rs",
+                "let (driver_umd, release) = driver_labels(desc.VendorId, umd);",
+            ),
+            ("host.rs", "rdna2 = policy.family == crate::vendor::GpuFamily::Rdna2,"),
+            ("host.rs", "&& !on_wine()"),
+            ("host.rs", "pub(crate) fn on_wine() -> bool {"),
+            (
+                "host.rs",
+                "!ntdll.is_null() && GetProcAddress(ntdll, c\"wine_get_version\".as_ptr().cast()).is_some()",
+            ),
+            ("host.rs", "let wine = on_wine();"),
+            ("host.rs", "let wine = on_wine();"),
+            ("nvprofile.rs", "if crate::host::on_wine() {"),
+            ("pipeline/blobs.rs", "if !crate::host::on_wine() {"),
+            (
+                "pipeline/blobs.rs",
+                "if DIR.get().is_none() || !crate::host::on_wine() {",
+            ),
+            (
+                "pipeline/make.rs",
+                "fn parse_preload_no_depth_mode(val: Option<&str>, on_wine: bool) -> PreloadNoDepthMode {",
+            ),
+            ("pipeline/make.rs", "let default = if on_wine {"),
+            (
+                "pipeline/make.rs",
+                "let mode = parse_preload_no_depth_mode(env.as_deref(), crate::host::on_wine());",
+            ),
+            ("pipeline/samplers.rs", "if crate::host::on_wine() || !nvidia(device) {"),
+            (
+                "pipeline.rs",
+                "let mb = worker_stack_mb(crate::host::on_wine(), std::env::var(\"LARP_WORKER_STACK_MB\").ok().as_deref());",
+            ),
+            ("shader_replace.rs", "crate::host::on_wine(),"),
+            ("streamline.rs", "if !crate::host::on_wine() {"),
+            ("watch.rs", "None if crate::host::on_wine() => 20.0,"),
+            (
+                "shader/emit/bitcode/opt.rs",
+                "if hash == 0 || !crate::emit::lower::host_nvidia() {",
+            ),
+            (
+                "shader/emit/bitcode/opt.rs",
+                ".unwrap_or_else(|| (wave_uniform_opt(), crate::emit::lower::host_nvidia()))",
+            ),
+            ("shader/emit/bitcode/opt.rs", "crate::emit::host_is_amd(),"),
+            ("shader/emit/by_hash.rs", "asked.unwrap_or_else(super::host_is_amd)"),
+            (
+                "shader/emit/key.rs",
+                "pub fn set_translator_facts(facts: TranslatorFacts) {",
+            ),
+            ("shader/emit/key.rs", "amd: host_is_amd(),"),
+            ("shader/emit/key.rs", "rdna2: host_is_rdna2(),"),
+            ("shader/emit/key.rs", "rx9000: host_rx_9000(),"),
+            ("shader/emit/key.rs", "nvidia: host_nvidia(),"),
+            (
+                "shader/emit/lower.rs",
+                "static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);",
+            ),
+            (
+                "shader/emit/lower.rs",
+                "static HOST_IS_AMD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);",
+            ),
+            ("shader/emit/lower.rs", "pub fn set_host_amd(on: bool) {"),
+            (
+                "shader/emit/lower.rs",
+                "HOST_IS_AMD.store(on, std::sync::atomic::Ordering::Relaxed);",
+            ),
+            ("shader/emit/lower.rs", "pub fn host_is_amd() -> bool {"),
+            (
+                "shader/emit/lower.rs",
+                "HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)",
+            ),
+            (
+                "shader/emit/lower.rs",
+                "static HOST_RDNA2: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);",
+            ),
+            ("shader/emit/lower.rs", "pub fn set_host_rdna2(on: bool) {"),
+            (
+                "shader/emit/lower.rs",
+                "HOST_RDNA2.store(on, std::sync::atomic::Ordering::Relaxed);",
+            ),
+            ("shader/emit/lower.rs", "pub fn host_is_rdna2() -> bool {"),
+            (
+                "shader/emit/lower.rs",
+                "HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)",
+            ),
+            ("shader/emit/lower.rs", "fn amd_switch(name: &str) -> bool {"),
+            ("shader/emit/lower.rs", "_ => host_is_amd(),"),
+            ("shader/emit/lower.rs", "amd_switch(\"LARP_PLAIN_INTS\")"),
+            ("shader/emit/lower.rs", "amd_switch(\"LARP_COHERENT_VIEWS\")"),
+            ("shader/emit/lower.rs", "amd_switch(\"LARP_BVH_FENCES\")"),
+            ("shader/emit/lower.rs", "amd_switch(\"LARP_HEAP_FIRST_LANE\")"),
+            ("shader/emit/lower.rs", "pub fn set_host_nvidia(on: bool) {"),
+            (
+                "shader/emit/lower.rs",
+                "HOST_NVIDIA.store(on, std::sync::atomic::Ordering::Relaxed);",
+            ),
+            ("shader/emit/lower.rs", "pub fn host_nvidia() -> bool {"),
+            (
+                "shader/emit/lower.rs",
+                "HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)",
+            ),
+            ("shader/emit/lower.rs", "user_zero_for(host_nvidia(), stage)"),
+            (
+                "shader/emit/lower.rs",
+                "resolve_host_float_bits(bits, HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed))",
+            ),
+            ("shader/emit/lower.rs", "pub fn set_host_max_wave(lanes: u32) {"),
+            (
+                "shader/emit/lower.rs",
+                "let (is_buffer, cbv) = heap_load_kind(&mut self.s, self.cur, stride, host_is_amd());",
+            ),
+            ("shader/emit/lower.rs", "&& host_is_amd()"),
+            (
+                "shader/emit/mod.rs",
+                "EffectiveSettings, TranslatorFacts, effective_settings, set_translator_facts,",
+            ),
+            (
+                "shader/emit/mod.rs",
+                "host_float_bits, host_max_wave, host_uses_wave32, set_host_max_wave, host_nvidia,",
+            ),
+            (
+                "shader/emit/mod.rs",
+                "set_host_nvidia, promote_bindings_enabled, root_budget_guard, with_promote_cbvs_disabled,",
+            ),
+            (
+                "shader/emit/mod.rs",
+                "pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_is_amd, set_host_amd};",
+            ),
+            ("shader/emit/mod.rs", "pub use lower::{host_is_rdna2, set_host_rdna2};"),
+            (
+                "shader/emit/mod.rs",
+                "VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit,",
+            ),
+            (
+                "shader/emit/mod.rs",
+                "static RX_9000: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);",
+            ),
+            (
+                "shader/emit/mod.rs",
+                "fn rx_9000_device(vendor: u32, device: u32) -> bool {",
+            ),
+            (
+                "shader/emit/mod.rs",
+                "vendor == 0x1002 && matches!(device, 0x7550 | 0x7590)",
+            ),
+            (
+                "shader/emit/mod.rs",
+                "pub fn set_host_rx_9000(vendor: u32, device: u32) -> bool {",
+            ),
+            ("shader/emit/mod.rs", "let selected = rx_9000_device(vendor, device);"),
+            (
+                "shader/emit/mod.rs",
+                "RX_9000.store(selected, std::sync::atomic::Ordering::Relaxed);",
+            ),
+            ("shader/emit/mod.rs", "pub fn host_rx_9000() -> bool {"),
+            (
+                "shader/emit/mod.rs",
+                "RX_9000.load(std::sync::atomic::Ordering::Relaxed)",
+            ),
+            ("shader/emit/mod.rs", "if !host_is_amd() {"),
+            (
+                "shader/emit/mod.rs",
+                "} else if RX_9000.load(std::sync::atomic::Ordering::Relaxed) {",
+            ),
+            (
+                "shader/emit/mod.rs",
+                "if matches!(first, Err(ShaderError::Unsupported { .. })) && host_is_amd() && lower::host_runs_wave64() && !host_uses_wave32() {",
+            ),
+            (
+                "shader/emit/mod.rs",
+                "if kills_go_on_takes(kills_go_on(), lower::host_is_amd(), kills_go_on_default(), by_hash::hash(c))",
+            ),
+            ("shader/emit/mod.rs", "_ => lower::host_is_amd(),"),
+            (
+                "shader/emit/mod.rs",
+                "kills_go_on_default_for(lower::host_is_amd(), lower::host_is_rdna2())",
+            ),
+            (
+                "shader/emit/mod.rs",
+                "fn kills_go_on_default_for(is_amd: bool, rdna2: bool) -> bool {",
+            ),
+            ("shader/emit/mod.rs", "pub fn rdna2_device(device: u32) -> bool {"),
+            (
+                "shader/emit/mod.rs",
+                "device != 0x73F0 && matches!(device, 0x73A0..=0x73FF | 0x7420..=0x743F)",
+            ),
+            (
+                "shader/emit/mod.rs",
+                "kills_go_on_key_of(no_live_quads(), kills_go_on(), lower::host_is_amd(), kills_go_on_default())",
+            ),
+            (
+                "shader/emit/mod.rs",
+                "(!lower::host_is_amd()).then(|| kills_go_on().key(false)).flatten()",
+            ),
+            ("shader/emit/shader/nonuniform.rs", "lower::host_is_amd(),"),
+            ("shader/emit/shader/nonuniform.rs", "lower::host_is_rdna2(),"),
+            ("shader/emit/shader.rs", "pub fn set_view_heap_limit(null_slot: u32) {"),
+            ("shader/emit/shader.rs", "pub fn set_view_title_limit(null_slot: u32) {"),
             ("pipeline/samplers.rs", ".is_ok_and(|d| d.VendorId == 0x10de)"),
             ("shader_replace.rs", "larp_shader::emit::host_is_amd(),"),
             // Guest adapter identity, candidate selection and device setup.
@@ -809,25 +1317,34 @@ mod tests {
                 "if crate::vendor::Vendor::from(desc.VendorId) == crate::vendor::Vendor::Nvidia {",
             ),
         ];
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-        let mut dirs = vec![root.clone()];
-        while let Some(dir) = dirs.pop() {
-            for entry in fs::read_dir(dir).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    dirs.push(path);
-                    continue;
-                }
-                if !path.extension().is_some_and(|e| e == "rs") || path == root.join("vendor.rs") {
-                    continue;
-                }
-                let file = path.strip_prefix(&root).unwrap().to_str().unwrap().replace('\\', "/");
-                if matches!(file.as_str(), "framewarp/field/tests.rs" | "host/wait_test_support.rs") {
-                    continue;
-                }
-                let source = fs::read_to_string(&path).unwrap();
-                if let Some((number, word)) = policy_violation(&file, &source, &mut exceptions) {
-                    panic!("{file}:{number}: use crate::vendor for {word}");
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for (root, prefix) in [(base.join("src"), ""), (base.join("../larp-shader/src"), "shader/")] {
+            let mut dirs = vec![root.clone()];
+            while let Some(dir) = dirs.pop() {
+                for entry in fs::read_dir(dir).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_dir() {
+                        dirs.push(path);
+                        continue;
+                    }
+                    if !path.extension().is_some_and(|e| e == "rs") {
+                        continue;
+                    }
+                    let file = format!(
+                        "{prefix}{}",
+                        path.strip_prefix(&root).unwrap().to_str().unwrap().replace('\\', "/")
+                    );
+                    if matches!(
+                        file.as_str(),
+                        "vendor.rs" | "framewarp/field/tests.rs" | "host/wait_test_support.rs"
+                    ) {
+                        continue;
+                    }
+                    let source = fs::read_to_string(&path).unwrap();
+                    let clean = without_comments(&source);
+                    if let Some((number, word)) = policy_violation(&file, &clean, &mut exceptions) {
+                        panic!("{file}:{number}: use crate::vendor for {word}");
+                    }
                 }
             }
         }

@@ -115,6 +115,11 @@ mod f16native;
 #[cfg(feature = "host")]
 pub mod host;
 mod interphigh;
+pub mod key;
+pub use key::{
+    EffectiveSettings, TranslatorFacts, effective_settings, set_translator_facts,
+    settings_generation, settings_hash, signature_of,
+};
 mod lower;
 mod made;
 mod meshexact;
@@ -230,7 +235,12 @@ fn rx_9000_device(vendor: u32, device: u32) -> bool {
 pub fn set_host_rx_9000(vendor: u32, device: u32) -> bool {
     let selected = rx_9000_device(vendor, device);
     RX_9000.store(selected, std::sync::atomic::Ordering::Relaxed);
+    key::settings_changed();
     selected
+}
+
+pub fn host_rx_9000() -> bool {
+    RX_9000.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// The lowering and clean-up passes that run before DXIL is written.
@@ -745,6 +755,11 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         packed_shifts: false,
         lds_meetings: [0; 2],
     })
+}
+
+/// The stage selected by the normal translator, before lowering or substitution.
+pub fn translation_stage(container: &[u8]) -> Result<HwStage, ShaderError> {
+    Ok(translated_program(&Container::parse(container)?)?.stage)
 }
 
 /// The program of `c` that [`translate`] translates: its vertex, pixel, compute or mesh
