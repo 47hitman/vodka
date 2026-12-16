@@ -21,6 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
 use crate::askwhy::{Ask, Who};
+use crate::heapfeed::heap_scatter_enabled as heap_scatter_on;
 use crate::hostmem::Pool;
 
 mod cardwait;
@@ -2103,11 +2104,14 @@ pub(crate) fn host() -> Option<&'static Host> {
 /// Called before starting title code, after the usual upscaler probes.
 /// Reuse their device or original failure without retrying initialization.
 pub fn require_gameplay_device() -> Result<(), &'static str> {
-    host_for(HostUse::Gameplay)?;
+    let host = host_for(HostUse::Gameplay)?;
     static PREWARMED: std::sync::Once = std::sync::Once::new();
     PREWARMED.call_once(|| {
         crate::query::prewarm(8);
         crate::detile_gpu::prewarm();
+        if heap_scatter_on() {
+            let _ = HEAP_SCATTER.get_or_init(|| HeapScatter::init(host));
+        }
     });
     Ok(())
 }
@@ -4936,9 +4940,262 @@ fn checked_scatter_range(start_idx: usize, end_idx: usize) -> Option<(u32, u32)>
     Some((start, count))
 }
 
+fn scatter_eligible<R: PartialEq>(copy: &CopyUp<R>, dst: &R) -> bool {
+    copy.class == CopyClass::Heap
+        && &copy.to == dst
+        && copy.at.saturating_add(copy.len) <= u64::from(u32::MAX)
+        && copy.offset.saturating_add(copy.len) <= u64::from(u32::MAX)
+}
+
+// Keep indices into the current drain, never resource references, in scratch.
+#[derive(Default)]
+struct ScatterGroup {
+    source_index: usize,
+    entries: Vec<ScatterEntry>,
+}
+
+type ScatterCopy = (usize, u64, u64, u64);
+
+thread_local! {
+    static SCATTER_SOURCES: std::cell::Cell<FastMap<usize, usize>> = std::cell::Cell::default();
+    static SCATTER_GROUPS: std::cell::Cell<Vec<ScatterGroup>> = const { std::cell::Cell::new(Vec::new()) };
+    static SCATTER_UNALIGNED: std::cell::Cell<Vec<ScatterCopy>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
+struct ScatterScratch {
+    sources: FastMap<usize, usize>,
+    groups: Vec<ScatterGroup>,
+    unaligned: Vec<ScatterCopy>,
+}
+
+impl ScatterScratch {
+    fn take() -> Self {
+        Self {
+            sources: SCATTER_SOURCES.take(),
+            groups: SCATTER_GROUPS.take(),
+            unaligned: SCATTER_UNALIGNED.take(),
+        }
+    }
+
+    fn active_groups(&self) -> &[ScatterGroup] {
+        &self.groups[..self.sources.len()]
+    }
+
+    // Partition only after the copy planner has resolved every overlap.
+    // Keep whole unaligned spans intact so no shader store touches a neighbor.
+    fn push(&mut self, source: usize, index: usize, at: u64, offset: u64, len: u64) {
+        if (at | offset | len) & 3 != 0 {
+            self.unaligned.push((index, at, offset, len));
+            return;
+        }
+        let next = self.sources.len();
+        let group = *self.sources.entry(source).or_insert_with(|| {
+            if next == self.groups.len() {
+                self.groups.push(ScatterGroup::default());
+            }
+            self.groups[next].source_index = index;
+            next
+        });
+        let entries = &mut self.groups[group].entries;
+        let mut done = 0;
+        while done < len {
+            let chunk = (len - done).min(16 * 1024);
+            entries.push(ScatterEntry {
+                src_off: (offset + done) as u32,
+                dst_off: (at + done) as u32,
+                len_dw: (chunk / 4) as u32,
+                _pad: 0,
+            });
+            done += chunk;
+        }
+    }
+}
+
+impl Drop for ScatterScratch {
+    fn drop(&mut self) {
+        const KEEP_GROUPS: usize = 64;
+        const KEEP_ENTRIES: usize = 4_096;
+        const KEEP_UNALIGNED: usize = 4_096;
+        for group in &mut self.groups {
+            group.entries.clear();
+            group.entries.shrink_to(KEEP_ENTRIES);
+        }
+        self.groups.truncate(KEEP_GROUPS);
+        self.groups.shrink_to(KEEP_GROUPS);
+        self.sources.clear();
+        self.sources.shrink_to(KEEP_GROUPS);
+        self.unaligned.clear();
+        self.unaligned.shrink_to(KEEP_UNALIGNED);
+        SCATTER_SOURCES.set(std::mem::take(&mut self.sources));
+        SCATTER_GROUPS.set(std::mem::take(&mut self.groups));
+        SCATTER_UNALIGNED.set(std::mem::take(&mut self.unaligned));
+    }
+}
+
 #[cfg(test)]
 mod scatter_range_tests {
-    use super::{MAX_SCATTER_ENTRIES, checked_scatter_range};
+    use super::*;
+
+    #[test]
+    fn scatter_partition_separates_aligned_and_unaligned_disjointly() {
+        // Source, destination offset, source offset and length. Include a
+        // large span, repeated sources and a late overwrite inside a dword.
+        let spans = [
+            (7, 0, 4, 16_392),
+            (8, 16_396, 0, 12),
+            (7, 16_412, 32, 8),
+            (8, 16_421, 16, 1),
+            (7, 16_424, 21, 2),
+            (9, 16_427, 3, 3),
+            (9, 16_400, 6, 1),
+            (8, 16_432, 5, 4),
+        ];
+        let upload = |index: usize| {
+            let (from, at, offset, len) = spans[index];
+            copy_stream::Upload { to: 1, from, at, offset, len, class: CopyClass::Heap as usize }
+        };
+        let mut expected = vec![None; 16_436];
+        for (source, at, offset, len) in spans {
+            for i in 0..len {
+                expected[(at + i) as usize] = Some((source, offset + i));
+            }
+        }
+        let mut scratch = ScatterScratch::take();
+        copy_stream::prepare(spans.len(), upload).emit(upload, |index, at, offset, len| {
+            scratch.push(spans[index].0, index, at, offset, len);
+        });
+        let mut actual = vec![None; expected.len()];
+        let mut record = |index: usize, at: u64, offset: u64, len: u64| {
+            for i in 0..len {
+                let byte = &mut actual[(at + i) as usize];
+                assert!(byte.replace((spans[index].0, offset + i)).is_none(), "overlapping output");
+            }
+        };
+        assert_eq!(scratch.active_groups().len(), 2);
+        for group in scratch.active_groups() {
+            for entry in &group.entries {
+                assert_eq!((entry.src_off | entry.dst_off) & 3, 0);
+                assert!((1..=4096).contains(&entry.len_dw));
+                record(group.source_index, entry.dst_off.into(), entry.src_off.into(), u64::from(entry.len_dw) * 4);
+            }
+        }
+        for &(index, at, offset, len) in &scratch.unaligned {
+            assert_ne!((at | offset | len) & 3, 0);
+            record(index, at, offset, len);
+        }
+        assert_eq!(actual, expected);
+
+        // A subsequent copy-only drain must see none of the retained groups.
+        drop(scratch);
+        let mut scratch = ScatterScratch::take();
+        scratch.push(8, 0, 1, 0, 3);
+        assert!(scratch.active_groups().is_empty());
+        assert_eq!(scratch.unaligned, [(0, 1, 0, 3)]);
+    }
+
+    #[test]
+    fn scatter_falls_back_only_on_non_heap_or_4gb_overflow() {
+        let max = u64::from(u32::MAX);
+        let mut copy = CopyUp { class: CopyClass::Heap, to: 1, from: 2, at: max - 3, offset: 1, len: 3 };
+        assert!(scatter_eligible(&copy, &1));
+        assert!(!scatter_eligible(&copy, &2));
+        copy.class = CopyClass::Object;
+        assert!(!scatter_eligible(&copy, &1));
+        copy.class = CopyClass::Heap;
+        copy.at += 1;
+        assert!(!scatter_eligible(&copy, &1));
+        copy.at = 0;
+        copy.offset = max - 3;
+        assert!(scatter_eligible(&copy, &1));
+        copy.offset += 1;
+        assert!(!scatter_eligible(&copy, &1));
+        copy.offset = u64::MAX;
+        assert!(!scatter_eligible(&copy, &1));
+    }
+
+    #[test]
+    #[ignore = "run alone on a hardware adapter with LARP_D3D12_DEBUG=1 and heap scatter enabled"]
+    fn scatter_mixed_writes_reach_raw_and_element_alias_in_both_send_modes() {
+        const LINE: u64 = 1 << 16;
+        const BYTES: u64 = 1_000 * 12 + 36;
+        let host = host().expect("D3D12 host");
+        let messages = host.messages.as_ref().expect("enable the D3D12 debug layer");
+        let _submission = host.submitted.lock().unwrap();
+        assert_eq!(submissions(), (0, 0), "run this test alone");
+        // As in Shadow::on_element, place a second buffer one 64 KiB line
+        // into the heap so the same bytes start on its 12-byte element grid.
+        let (dst, heap) = host.uav_buffer_in_heap(Pool::FedHeap, 2 * LINE).unwrap();
+        let alias = host.uav_buffer_from(&heap, LINE, LINE).unwrap();
+        let (src, data) = host.upload_buffer(Pool::Upload, LINE).unwrap();
+        let readback = host.read_back_buffer(Pool::ReadBack, 2 * BYTES).unwrap();
+        // SAFETY: the isolated device and the debug queue live through both sends.
+        let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        unsafe { messages.ClearStoredMessages() };
+        // Non-prelude (async compute) drains must stay on the copy queue so
+        // compute and graphics do not serialize against each other.
+        {
+            let number = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+            let mut copies = Vec::new();
+            let mut expected = Vec::new();
+            for i in 0..1_017u64 {
+                // Separate the source spans so the copy planner cannot fold them.
+                let (offset, len) = match i {
+                    0..1_000 => (i * 16, 12),
+                    1_000..1_015 => (i * 16 + 1, 2),
+                    _ => (i * 16 + 1, 3),
+                };
+                let at = LINE + expected.len() as u64;
+                let bytes = (i * 31 + number).to_le_bytes().repeat(2);
+                let bytes = &bytes[..len as usize];
+                expected.extend_from_slice(bytes);
+                // SAFETY: each span fits in the upload. We wait before reusing it.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), data.add(offset as usize), bytes.len()) };
+                copies.push(CopyUp { class: CopyClass::Heap, to: &dst, from: &src, at, offset, len });
+            }
+            assert_eq!(expected.len(), BYTES as usize);
+            assert!(!host.heap_scatter_send(number, &copies, None));
+            let mut prelude = PreludeSends::default();
+            assert!(host.heap_scatter_send(number, &copies, Some(&mut prelude)));
+            let (lease, list) = host.small_list().unwrap();
+            // SAFETY: both placed buffers cover BYTES. Read the alias first in
+            // the same execution batch as deferred scatter, then switch to raw.
+            unsafe {
+                list.CopyBufferRegion(&readback, 0, &alias, 0, BYTES);
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                    ..Default::default()
+                }]);
+                list.CopyBufferRegion(&readback, BYTES, &dst, LINE, BYTES);
+                list.Close().unwrap();
+                prelude.push(list.cast().unwrap());
+                host.flush_prelude_sends(&mut prelude);
+                host.queues[crate::queues::GRAPHICS].Signal(&fence, number).unwrap();
+                fence.SetEventOnCompletion(number, HANDLE::default()).unwrap();
+                host.device.GetDeviceRemovedReason().unwrap();
+                let mut ptr = std::ptr::null_mut();
+                readback.Map(0, None, Some(&mut ptr)).unwrap();
+                let result = std::slice::from_raw_parts(ptr.cast::<u8>(), (2 * BYTES) as usize).to_vec();
+                readback.Unmap(0, Some(&D3D12_RANGE::default()));
+                assert_eq!(&result[..BYTES as usize], &expected, "alias");
+                assert_eq!(&result[BYTES as usize..], &expected, "raw");
+            }
+            keep_small(number, (lease, list), Vec::new());
+            FINISHED.store(number, Ordering::Release);
+            bury(number);
+        }
+        // SAFETY: size each aligned message buffer from the debug queue.
+        unsafe {
+            for i in 0..messages.GetNumStoredMessages() {
+                let mut size = 0;
+                messages.GetMessage(i, None, &mut size).unwrap();
+                let mut buffer = vec![0u64; size.div_ceil(8)];
+                let msg = buffer.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                messages.GetMessage(i, Some(msg), &mut size).unwrap();
+                let description = std::slice::from_raw_parts((*msg).pDescription, (*msg).DescriptionByteLength);
+                assert!((*msg).Severity.0 > D3D12_MESSAGE_SEVERITY_WARNING.0, "{}", String::from_utf8_lossy(description));
+            }
+        }
+    }
 
     #[test]
     fn scatter_range_accepts_in_bounds_and_rejects_32bit_byte_overflow() {
@@ -4975,14 +5232,6 @@ struct HeapScatter {
 }
 
 static HEAP_SCATTER: OnceLock<Option<HeapScatter>> = OnceLock::new();
-
-fn heap_scatter_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_HEAP_SCATTER")
-            .is_ok_and(|value| matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
-    })
-}
 
 impl HeapScatter {
     fn init(host: &Host) -> Option<Self> {
@@ -5025,6 +5274,7 @@ impl HeapScatter {
                 Some(s)
             }
             Err(e) => {
+                crate::heapfeed::note_heap_scatter_failed();
                 tracing::warn!(error = %e, "heap scatter: unavailable, falling back to copy queue");
                 None
             }
@@ -9314,12 +9564,11 @@ impl Host {
         keep_small(number, (lease, list), held);
     }
 
-    /// Drains the fed heap during preparation and again before recording the
-    /// queue dependencies. Keep the ordering of the two drains even when one
-    /// scatters on graphics and the other uploads on the copy queue.
+    /// Drain before recording queue dependencies. When an earlier drain
+    /// ran during preparation, preserve its order across both queues.
     fn heap_send(&self, number: u64, mut prelude: Option<&mut PreludeSends>, batch: &mut CopyBatch) {
         crate::heapfeed::send(number, |copies| {
-            if self.heap_scatter_send(number, copies, prelude.as_deref_mut(), batch) {
+            if self.heap_scatter_send(number, copies, prelude.as_deref_mut()) {
                 return;
             }
             if let Some(sends) = prelude
@@ -9336,138 +9585,117 @@ impl Host {
     }
 
     /// Keeps the surviving, disjoint bytes from the normal copy plan and
-    /// groups them by upload buffer for the compute shader. Unsupported
-    /// ranges and unavailable GPU resources use the regular copy queue.
+    /// groups them by upload buffer for the compute shader on coalesced
+    /// graphics submissions. Async-compute submissions (no prelude),
+    /// unsupported ranges and unavailable GPU resources use the copy queue.
     fn heap_scatter_send(
         &self,
         number: u64,
         copies: &[CopyUp<&ID3D12Resource>],
         prelude: Option<&mut PreludeSends>,
-        batch: &mut CopyBatch,
     ) -> bool {
-        if copies.len() < 64 || !heap_scatter_on() {
+        let Some(prelude) = prelude else {
+            return false;
+        };
+        if copies.len() < 16 || !heap_scatter_on() {
             return false;
         }
         let dst = copies[0].to;
-        if copies.iter().any(|copy| {
-            !matches!(copy.class, CopyClass::Heap)
-                || copy.to != dst
-                || copy.len == 0
-                || (copy.at | copy.offset | copy.len) & 3 != 0
-                || copy.at.saturating_add(copy.len) > u64::from(u32::MAX)
-                || copy.offset.saturating_add(copy.len) > u64::from(u32::MAX)
-        }) {
+        if !copies.iter().all(|copy| scatter_eligible(copy, &dst)) {
             return false;
         }
         let Some(scatter) = HEAP_SCATTER.get_or_init(|| HeapScatter::init(self)).as_ref() else {
             return false;
         };
         let _zone = larp_tracy::zone!("heap scatter upload");
-        const CHUNK_BYTES: u64 = 16 * 1024;
         let upload = |index: usize| copies[index].upload();
         let plan = copy_stream::prepare(copies.len(), upload);
-        let mut sources = FastMap::default();
-        let mut groups: Vec<(&ID3D12Resource, Vec<ScatterEntry>)> = Vec::new();
+        if plan.is_empty() {
+            return true;
+        }
+        let mut scratch = ScatterScratch::take();
         let mut sent_copies = 0;
         let mut sent_bytes = 0;
         plan.emit(upload, |index, at, offset, len| {
-            let source = copies[index].from;
-            let group = *sources.entry(source.as_raw() as usize).or_insert_with(|| {
-                let group = groups.len();
-                groups.push((source, Vec::new()));
-                group
-            });
-            let entries = &mut groups[group].1;
-            let mut done = 0;
-            while done < len {
-                let chunk = (len - done).min(CHUNK_BYTES);
-                entries.push(ScatterEntry {
-                    src_off: (offset + done) as u32,
-                    dst_off: (at + done) as u32,
-                    len_dw: (chunk / 4) as u32,
-                    _pad: 0,
-                });
-                done += chunk;
-            }
+            scratch.push(copies[index].from.as_raw() as usize, index, at, offset, len);
             sent_copies += 1;
             sent_bytes += len;
         });
-        let entries_len: usize = groups.iter().map(|(_, entries)| entries.len()).sum();
-        if entries_len == 0 || entries_len > MAX_SCATTER_ENTRIES {
+        let groups = scratch.active_groups();
+        let entries_len: usize = groups.iter().map(|group| group.entries.len()).sum();
+        if entries_len > MAX_SCATTER_ENTRIES {
             return false;
         }
-        let need_bytes = (entries_len * std::mem::size_of::<ScatterEntry>()) as u64;
-        let Some((entries_va, data)) = scatter.acquire(self, number, need_bytes) else {
-            return false;
+        let entry_buffer = if entries_len == 0 {
+            None
+        } else {
+            let need_bytes = (entries_len * std::mem::size_of::<ScatterEntry>()) as u64;
+            let Some(buffer) = scatter.acquire(self, number, need_bytes) else {
+                return false;
+            };
+            Some(buffer)
         };
         let Some((lease, list)) = self.small_list() else {
             return false;
         };
-        let ahead = prelude.is_none();
         self.graphics_send(crate::queues::SEND_COPIES, |_| true);
-        if ahead {
-            batch.flush(self, number);
-            self.behind_copies(crate::queues::GRAPHICS);
-        }
-        crate::cardzones::layer(&list, ahead, "layer: heap scatter upload");
+        crate::cardzones::layer(&list, false, "layer: heap scatter upload");
         // SAFETY: both the staging sources and the mapped entry area live
         // until this submission finishes. The plan provides disjoint writes.
         let recorded = unsafe {
             crate::submitzones::host(|| -> windows::core::Result<()> {
-                list.ResourceBarrier(&[transition(
-                    dst, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                )]);
-                list.SetComputeRootSignature(&scatter.root);
-                list.SetPipelineState(&scatter.pso);
-                list.SetComputeRootShaderResourceView(1, entries_va);
-                list.SetComputeRootUnorderedAccessView(3, dst.GetGPUVirtualAddress());
-                let mut entry = 0;
-                for (source, entries) in &groups {
-                    let end = entry + entries.len();
-                    let (base, count) = checked_scatter_range(entry, end).expect("validated scatter entry count");
-                    std::ptr::copy_nonoverlapping(entries.as_ptr(), data.cast::<ScatterEntry>().add(entry), entries.len());
-                    list.SetComputeRootShaderResourceView(2, source.GetGPUVirtualAddress());
-                    let mut dispatched = 0;
-                    while dispatched < count {
-                        let chunk = (count - dispatched).min(65_535);
-                        let constants = [base + dispatched, base + count];
-                        list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
-                        list.Dispatch(chunk, 1, 1);
-                        dispatched += chunk;
+                let mut state = D3D12_RESOURCE_STATE_COMMON;
+                if let Some((entries_va, data)) = entry_buffer {
+                    list.ResourceBarrier(&[transition(dst, state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                    state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                    list.SetComputeRootSignature(&scatter.root);
+                    list.SetPipelineState(&scatter.pso);
+                    list.SetComputeRootShaderResourceView(1, entries_va);
+                    list.SetComputeRootUnorderedAccessView(3, dst.GetGPUVirtualAddress());
+                    let mut entry = 0;
+                    for group in groups {
+                        let source = copies[group.source_index].from;
+                        let entries = &group.entries;
+                        let end = entry + entries.len();
+                        let (base, count) = checked_scatter_range(entry, end).expect("validated scatter entry count");
+                        std::ptr::copy_nonoverlapping(entries.as_ptr(), data.cast::<ScatterEntry>().add(entry), entries.len());
+                        list.SetComputeRootShaderResourceView(2, source.GetGPUVirtualAddress());
+                        let mut dispatched = 0;
+                        while dispatched < count {
+                            let chunk = (count - dispatched).min(65_535);
+                            let constants = [base + dispatched, base + count];
+                            list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                            list.Dispatch(chunk, 1, 1);
+                            dispatched += chunk;
+                        }
+                        entry = end;
                     }
-                    entry = end;
                 }
-                list.ResourceBarrier(&[transition(
-                    dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
-                )]);
-                if !ahead {
-                    // Later lists in this batch may read through a typed
-                    // alias placed over the fed heap at another alignment.
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
-                        ..Default::default()
-                    }]);
+                if !scratch.unaligned.is_empty() {
+                    list.ResourceBarrier(&[transition(dst, state, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                    state = D3D12_RESOURCE_STATE_COPY_DEST;
+                    for &(index, at, offset, len) in &scratch.unaligned {
+                        list.CopyBufferRegion(dst, at, copies[index].from, offset, len);
+                    }
                 }
+                list.ResourceBarrier(&[transition(dst, state, D3D12_RESOURCE_STATE_COMMON)]);
+                // Later lists in this batch may read through a typed alias
+                // placed over the fed heap at another alignment.
+                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                    ..Default::default()
+                }]);
                 crate::cardzones::layer_close(&list);
                 list.Close()?;
-                if let Some(batch) = prelude {
-                    batch.push(list.cast()?);
-                    batch.heap_scatter = Some(scatter);
-                } else {
-                    crate::residency::execute(&self.queues[crate::queues::GRAPHICS], &[Some(list.cast()?)]);
-                    scatter.signal(self);
-                }
+                prelude.push(list.cast()?);
+                prelude.heap_scatter = Some(scatter);
                 Ok(())
             })
         };
         if let Err(e) = recorded {
             fail(format_args!("heap scatter could not be sent on the graphics queue ({e})"));
         }
-        if ahead {
-            self.card_sent(crate::queues::GRAPHICS);
-        } else {
-            crate::cardzones::layer_prepend(&list, crate::queues::GRAPHICS);
-        }
+        crate::cardzones::layer_prepend(&list, crate::queues::GRAPHICS);
         keep_small(number, (lease, list), Vec::new());
         COPY_COUNTS[2 * CopyClass::Heap as usize].fetch_add(sent_copies, Ordering::Relaxed);
         COPY_COUNTS[2 * CopyClass::Heap as usize + 1].fetch_add(sent_bytes, Ordering::Relaxed);
@@ -12286,9 +12514,9 @@ impl Host {
         let mut settled = std::time::Duration::ZERO;
         let mut copy_batch = CopyBatch::new();
         if !own {
-            // Overlap the first drain with title preparation. Own submissions
-            // have no title work to overlap and use only the final drain.
-            if crate::heapfeed::queued() {
+            // A deferred graphics scatter cannot overlap preparation. Let
+            // the final drain coalesce those writes with the ones made here.
+            if crate::heapfeed::queued() && !(prelude_sends.is_some() && heap_scatter_on()) {
                 crate::submitzones::to(crate::submitzones::Place::SmallSend);
                 self.heap_send(this_submission, prelude_sends.as_mut(), &mut copy_batch);
             }
@@ -12578,7 +12806,7 @@ impl Host {
         if crate::shadow::owned_sends_waiting() {
             self.small_send(this_submission, prelude_sends.as_mut(), &mut copy_batch);
         }
-        // Drain the fed-heap writes announced during preparation. The
+        // Drain all fed-heap writes pending at the end of preparation. The
         // submission's lists run behind both the scatter and copy queues.
         if crate::heapfeed::queued() {
             self.heap_send(this_submission, prelude_sends.as_mut(), &mut copy_batch);
