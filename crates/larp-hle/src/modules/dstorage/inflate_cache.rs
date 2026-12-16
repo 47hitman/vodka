@@ -1,6 +1,6 @@
 //! Short-lived working set for ordinary zlib requests. Changing the camera can
 //! repeatedly request the same compressed blocks, even when the file data is
-//! already in the OS cache. BCPack uses the separate persistent store.
+//! already in the OS cache. Probe this before the persistent store.
 use super::{HRESULT, MEMORY_SOURCE, Request, Scratch, SourceBytes, ZLIB};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -105,8 +105,33 @@ fn allocate_output(
             super::fail(request, super::E_OUTOFMEMORY, "allocating zlib output")
         })?;
     }
-    data.resize(size, 0);
     Ok(data)
+}
+
+fn inflate_uninit(source: &[u8], data: &mut Vec<u8>, size: usize) -> Result<(), HRESULT> {
+    let _zone = larp_tracy::zone!("dstorage: inflate");
+    super::stats::timed(super::Phase::Inflate, || {
+        debug_assert!(data.is_empty());
+        if super::use_libdeflate()
+            && let Some(result) = super::DECOMP.with_borrow_mut(|slot| {
+                let decoder = slot.as_mut()?;
+                Some(decoder.zlib_uninit(source, &mut data.spare_capacity_mut()[..size]))
+            })
+        {
+            let written = result.map_err(|_| super::INVALID_DATA)?;
+            assert!(written <= size);
+            // SAFETY: libdeflate verified the stream and initialized this
+            // prefix of the reserved storage. Never expose the unused tail.
+            unsafe { data.set_len(written) };
+            return Ok(());
+        }
+        // zlib-rs requires initialized storage. Also use it if libdeflate
+        // couldn't allocate a decompressor on this worker.
+        data.resize(size, 0);
+        let result = super::inflate_zlib(source, data);
+        data.truncate(result.unwrap_or(0));
+        result.map(|_| ()).map_err(|_| super::INVALID_DATA)
+    })
 }
 
 fn budget_mb(ram: Option<u64>) -> usize {
@@ -217,36 +242,32 @@ impl Entry<'_> {
     }
 }
 
+pub(super) enum Lookup {
+    Hit(Arc<Vec<u8>>),
+    Miss(Miss),
+    Direct,
+}
+
+// None still needs private scratch for replay, but won't populate the cache.
+pub(super) struct Miss(Option<(Key, usize)>);
+
 /// File reads are stable for the life of the open, read-only, FILE_SHARE_READ
 /// handle. A new open always receives a fresh generation, even at the same
 /// path and object address. Memory sources can be overwritten between reads.
-pub(super) fn serve(request: &Request) -> Option<Result<Entry<'_>, HRESULT>> {
-    serve_with_limit(request, budget())
+pub(super) fn lookup(request: &Request) -> Lookup {
+    lookup_with_limit(request, budget())
 }
 
-fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry<'_>, HRESULT>> {
+fn lookup_with_limit(request: &Request, limit: usize) -> Lookup {
     if request.options != ZLIB && request.options != (ZLIB | MEMORY_SOURCE) {
-        return None;
+        return Lookup::Direct;
     }
     let size = request.destination_size;
     if size as usize > MAX_RECORD_BYTES || request.source_size == 0 || request.source.is_null() {
-        return None;
+        return Lookup::Direct;
     }
     if size < 4096 || size as usize > limit {
-        // Keep retryable decodes private even with the cache disabled. A
-        // decoder can write past its returned prefix (e.g. libdeflate's wide
-        // stores on padded input). Never publish these bytes on success.
-        return Some((|| {
-            let compressed = super::unpacked_source(request, 0)?;
-            let mut data = Scratch::intermediate(size as usize).map_err(|_| {
-                super::fail(request, super::E_OUTOFMEMORY, "allocating zlib output")
-            })?;
-            let Ok(n) = super::inflate(&compressed, &mut data) else {
-                return Ok(Entry::Replay(compressed));
-            };
-            data.truncate(n);
-            Ok(Entry::Uncached(data))
-        })());
+        return Lookup::Miss(Miss(None));
     }
     let memory = request.options & MEMORY_SOURCE != 0;
     let source = if memory {
@@ -268,29 +289,61 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry<'_>,
     let bucket = shard(&key);
     let hit = bucket.lock().unwrap_or_else(|e| e.into_inner()).get(&key);
     count(hit.is_some(), size as usize, memory);
-    if let Some(data) = hit {
-        return Some(Ok(Entry::Decoded(data)));
+    match hit {
+        Some(data) => Lookup::Hit(data),
+        None => Lookup::Miss(Miss(Some((key, limit)))),
     }
+}
+
+impl Miss {
+    /// Promote a verified disk hit using the same key, admission limits and
+    /// retirement path as a fresh inflate. A failed copy is just a cache miss.
+    pub(super) fn remember_stored(self, bytes: &[u8]) {
+        let Some((key, limit)) = self.0 else { return };
+        let size = key.size as usize;
+        let mut data = Vec::new();
+        if bytes.len() > size || data.try_reserve_exact(size).is_err() {
+            return;
+        }
+        data.extend_from_slice(bytes);
+        Self::remember(key, limit, data);
+    }
+
     // No lock held during I/O, decoding or copying to the title. Cache only
     // successful results, and never remember uninitialised destination tails.
-    Some((|| {
-        let compressed = super::unpacked_source(request, 0)?;
+    pub(super) fn serve<'a>(self, request: &Request, compressed: SourceBytes<'a>) -> Result<Entry<'a>, HRESULT> {
+        let size = request.destination_size as usize;
+        let Some((key, limit)) = self.0 else {
+            // Keep retryable decodes private even with the cache disabled. A
+            // decoder can write past its returned prefix on padded input.
+            let mut data = Scratch::intermediate(size).map_err(|_| {
+                super::fail(request, super::E_OUTOFMEMORY, "allocating zlib output")
+            })?;
+            let Ok(n) = super::inflate(&compressed, &mut data) else {
+                return Ok(Entry::Replay(compressed));
+            };
+            data.truncate(n);
+            return Ok(Entry::Uncached(data));
+        };
         let mut data = allocate_output(request, Vec::try_reserve_exact, release_decoded)?;
         // #820/#827: a decoder may have written part of a block when it
         // fails, with no reliable byte count. Keep the same source alive
         // through recovery and any final replay inside into_destination.
-        let Ok(n) = super::inflate(&compressed, &mut data) else {
+        if inflate_uninit(&compressed, &mut data, size).is_err() {
             return Ok(Entry::Replay(compressed));
-        };
-        data.truncate(n);
+        }
 
+        Ok(Entry::Decoded(Self::remember(key, limit, data)))
+    }
+
+    fn remember(key: Key, limit: usize, data: Vec<u8>) -> Arc<Vec<u8>> {
         let decoded = Arc::new(data);
         RETIRED.with_borrow_mut(|retired| {
-            insert_and_collect(bucket, key, &decoded, limit, retired);
+            insert_and_collect(shard(&key), key, &decoded, limit, retired);
             retired.clear();
         });
-        Ok(Entry::Decoded(decoded))
-    })())
+        decoded
+    }
 }
 
 /// Failed plain file reads only. Use the original handle for the retry,
@@ -432,7 +485,7 @@ pub(super) mod tests {
 
     thread_local! {
         pub(in super::super) static NOTIFIED: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
-        pub(super) static LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
+        pub(in super::super) static LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
     }
 
     fn compressed(len: usize) -> Vec<u8> {
@@ -650,6 +703,34 @@ pub(super) mod tests {
             size: 8,
         }
     }
+
+    #[test]
+    fn stored_result_respects_ram_admission_and_keeps_only_the_verified_prefix() {
+        let key = Key { size: 16384, ..key(u64::MAX) };
+        let cached = || shard(&key).lock().unwrap().get(&key);
+        let payload = vec![0x31; key.size as usize - 7];
+        Miss(None).remember_stored(&payload);
+        assert!(cached().is_none());
+        Miss(Some((key, MIB))).remember_stored(&vec![0; key.size as usize + 1]);
+        assert!(cached().is_none());
+        Miss(Some((key, MIB))).remember_stored(&payload);
+        let hit = cached().expect("disk hit retained for the next read");
+        assert_eq!(hit.as_slice(), payload);
+        assert_eq!(hit.capacity(), key.size as usize);
+    }
+
+    #[test]
+    fn only_verified_bytes_become_visible_in_reserved_output() {
+        let mut input = compressed(4096);
+        let mut data = Vec::with_capacity(8192);
+        *input.last_mut().unwrap() ^= 1;
+        assert_eq!(inflate_uninit(&input, &mut data, 8192), Err(INVALID_DATA));
+        assert!(data.is_empty());
+        *input.last_mut().unwrap() ^= 1;
+        inflate_uninit(&input, &mut data, 8192).unwrap();
+        assert_eq!(data, [0x33; 4096]);
+    }
+
     #[test]
     fn allocation_releases_once_and_retries_once_or_returns_oom() {
         let (request, _) = memory_request(b"test", 4096);
@@ -666,11 +747,12 @@ pub(super) mod tests {
             if fail_again {
                 assert_eq!(result.unwrap_err(), super::super::E_OUTOFMEMORY);
             } else {
-                assert_eq!(result.unwrap(), vec![0; 4096]);
+                let data = result.unwrap();
+                assert!(data.is_empty() && data.capacity() >= 4096);
             }
         }
         let data = allocate_output(&request, Vec::try_reserve_exact, || panic!("unneeded release")).unwrap();
-        assert_eq!(data, vec![0; 4096]);
+        assert!(data.is_empty() && data.capacity() >= 4096);
     }
 
     #[test]
@@ -965,6 +1047,15 @@ pub(super) mod tests {
 
     #[test]
     fn repeated_decode_matches_bytes_and_never_reuses_a_mutated_memory_source() {
+        fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry<'_>, HRESULT>> {
+            match lookup_with_limit(request, limit) {
+                Lookup::Hit(bytes) => Some(Ok(Entry::Decoded(bytes))),
+                Lookup::Miss(miss) => Some(super::super::unpacked_source(request, 0)
+                    .and_then(|source| miss.serve(request, source))),
+                Lookup::Direct => None,
+            }
+        }
+
         // Two equal-size compressed streams at the same address, shorter than
         // the destination. A cache hit must not change either written length.
         let mut src: [u8; 28] = [
