@@ -499,6 +499,10 @@ function requiredMessages() {
     'platform/windows/checks', 'save_import']
     .map(name => read('../src-tauri/src/' + name + '.rs')).join('\n')
   for (const message of [
+    "The graphics card shown here does not support hardware scheduling.",
+    "Enabled in Windows settings but still inactive on this card. You may need to restart Windows.",
+    "Enabled in Windows settings. The current state could not be checked.",
+    "Disabled in Windows settings. The current state could not be checked.",
     "The driver's shader heap is raised for vodka.exe (fewer 0x887A0005 device resets).",
     "Missing shader-replace folder next to vodka.exe. Extract the full vodka-win64.zip archive (including shader-replace) into one folder.",
     "Downloading official archive",

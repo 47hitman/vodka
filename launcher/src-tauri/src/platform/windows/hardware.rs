@@ -4,6 +4,7 @@ use crate::hardware::{AdditionalAdapter, Hardware, architecture};
 mod linux_tests;
 
 pub(super) struct Adapter {
+    pub(super) luid: windows::Win32::Foundation::LUID,
     pub gpu: String,
     pub vendor: u32,
     pub vram: usize,
@@ -52,6 +53,7 @@ pub(super) fn adapters() -> Vec<Adapter> {
                     .filter(|v| *v > 0)
                     .map(|v| v as u64);
                 Some(Adapter {
+                    luid: desc.AdapterLuid,
                     gpu: String::from_utf16_lossy(&desc.Description)
                         .trim_end_matches('\0')
                         .to_owned(),
@@ -136,6 +138,7 @@ mod tests {
 
     fn card(vendor: u32, umd: Option<u64>) -> Adapter {
         Adapter {
+            luid: Default::default(),
             gpu: format!("GPU {vendor:x}"),
             vendor,
             vram: 8 << 30,
