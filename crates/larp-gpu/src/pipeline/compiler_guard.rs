@@ -1,6 +1,9 @@
 //! Narrow port of iceboerg00/larp-amd fdfe2bd (GPL-3.0) via
 //! VGLALALA/vodka-rdna bbd26617 (v1.2.3). Only the D3D12 call is in SEH.
 
+use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use larp_shader::HwStage;
 use larp_shader::emit::host::{PipelineDesc, create_pipeline};
 use windows::Win32::Graphics::Direct3D12::ID3D12PipelineState;
@@ -58,14 +61,72 @@ pub(crate) unsafe fn offline(desc: PipelineDesc<'_>) -> Result<ID3D12PipelineSta
     result
 }
 
+#[derive(Clone, Copy)]
+struct Request {
+    key: u128,
+    startup: bool,
+    asked: *const AtomicU64,
+}
+
+thread_local! {
+    static REQUEST: Cell<Option<Request>> = const { Cell::new(None) };
+}
+
+/// A rejected load may be promoted to a draw before its fresh creation.
+/// Recheck the atomic for each attempt, without taking a queue or map lock.
+pub(crate) fn with_request<T>(key: &str, startup: bool, asked: &AtomicU64, build: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Request>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REQUEST.set(self.0);
+        }
+    }
+    let request = u128::from_str_radix(key, 16).ok().map(|key| Request { key, startup, asked });
+    let _restore = Restore(REQUEST.replace(request));
+    build()
+}
+
+fn observe<T>(
+    observer: Option<&crate::pipeline::PsoObserver>,
+    kind: &str,
+    name: &str,
+    mode: &str,
+    call: impl FnOnce() -> T,
+) -> T {
+    let (Some(observer), Some(request)) = (observer, REQUEST.get()) else {
+        return call();
+    };
+    // SAFETY: only with_request installs this pointer, on this thread,
+    // with a live shared borrow through the call and restoration on unwind.
+    // No pointer escapes to the observer.
+    let speculative = request.startup && unsafe { (*request.asked).load(Ordering::Relaxed) == u64::MAX };
+    let mut call = Some(call);
+    let mut result = None;
+    (observer.attempt)(request.key, speculative, kind, name, mode, &mut || {
+        if let Some(call) = call.take() {
+            result = Some(call());
+        }
+    });
+    // Even a disabled or failing observer must never swallow a creation.
+    result.unwrap_or_else(|| call.unwrap()())
+}
+
 /// The caller must supply a valid, live D3D12 descriptor and device.
 pub(crate) unsafe fn create(
     desc: PipelineDesc<'_>,
     name: &str,
     mode: &str,
 ) -> Result<ID3D12PipelineState> {
-    // SAFETY: the caller keeps the descriptor and its data live.
-    unsafe { create_inner(desc, Some(name), mode) }
+    let kind = match &desc {
+        PipelineDesc::Compute(..) => "compute",
+        PipelineDesc::Graphics(..) => "graphics",
+        PipelineDesc::Stream(..) => "stream",
+    };
+    observe(crate::pipeline::pso_observer(), kind, name, mode, || {
+        // SAFETY: the caller keeps the descriptor and its data live for
+        // both the native guard and the direct call.
+        unsafe { create_inner(desc, Some(name), mode) }
+    })
 }
 
 unsafe fn create_inner(
@@ -238,6 +299,39 @@ mod native {
 #[cfg(test)]
 mod tests {
     use super::{HwStage, shader_label, with_offline_shader};
+
+    #[test]
+    fn live_attempts_scope_exact_requests_and_observe_promotion_between_load_and_make() {
+        use super::{AtomicU64, Ordering, observe, with_request};
+        use crate::pipeline::PsoObserver;
+        let observer = PsoObserver {
+            defer: |_| false,
+            drained: || {},
+            attempt: |key, speculative, kind, name, mode, call| {
+                assert_eq!(key, 42);
+                assert_eq!(name, "blob");
+                assert!(matches!(kind, "compute" | "graphics" | "stream"));
+                assert_eq!(speculative, mode == "load");
+                call();
+                call(); // An observer cannot repeat the driver call.
+            },
+        };
+        for kind in ["compute", "graphics", "stream"] {
+            let asked = AtomicU64::new(u64::MAX);
+            let mut attempts = 0;
+            with_request("2a", true, &asked, || {
+                let refused = observe(Some(&observer), kind, "blob", "load", || {
+                    attempts += 1;
+                    Err::<(), _>("rejected")
+                });
+                assert!(refused.is_err());
+                asked.store(1, Ordering::Relaxed);
+                observe(Some(&observer), kind, "blob", "make", || attempts += 1);
+            });
+            assert_eq!(attempts, 2);
+            assert!(super::REQUEST.get().is_none());
+        }
+    }
 
     #[test]
     fn compiler_guard_offline_labels_only_the_checked_container_and_its_stub() {

@@ -37,6 +37,67 @@ const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 /// Frames listed per report.
 pub(crate) const MAX_FRAMES: usize = 40;
 
+/// Only plain values cross into the fault handler. Even a fault during
+/// unwinding must never leave a pointer into a compiler worker's stack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PsoPhase {
+    Validation,
+    StartupLoad,
+    StartupMake,
+    DemandLoad,
+    DemandMake,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PsoKind {
+    Compute,
+    Graphics,
+    Stream,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PsoStage {
+    Ls, Hs, Es, Gs, Vs, Ps, Ms, Cs, Pipeline,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PsoContext {
+    pub phase: PsoPhase,
+    pub id: u128,
+    pub kind: PsoKind,
+    pub stage: PsoStage,
+    pub input: Option<u64>,
+    pub run: u128,
+    pub worker: u32,
+    pub sequence: u64,
+}
+
+impl std::fmt::Display for PsoContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "pso phase={:?} id={:032x} kind={:?} stage={:?}",
+            self.phase, self.id, self.kind, self.stage)?;
+        if let Some(input) = self.input {
+            write!(f, " input={input:016x}")?;
+        }
+        write!(f, " run={:032x} worker={} sequence={}", self.run, self.worker, self.sequence)
+    }
+}
+
+thread_local! {
+    static PSO: std::cell::Cell<Option<PsoContext>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn with_pso_context<T>(context: PsoContext, call: impl FnOnce() -> T) -> T {
+    struct Restore(Option<PsoContext>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PSO.set(self.0);
+        }
+    }
+    let _restore = Restore(PSO.replace(Some(context)));
+    call()
+}
+
 /// The file crash reports are appended to, besides being printed.
 static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 // Opening a path can allocate. Keep an append handle ready for SEH.
@@ -855,6 +916,9 @@ fn report_details(
         )
         .as_str(),
     );
+    if let Ok(Some(pso)) = PSO.try_with(std::cell::Cell::get) {
+        line(fixed!(256, "  {pso}").as_str());
+    }
     line(
         fixed!(
             256,
@@ -1589,6 +1653,29 @@ mod report_tests {
         }
     }
 
+    fn sample_pso() -> PsoContext {
+        PsoContext {
+            phase: PsoPhase::Validation, id: 3, kind: PsoKind::Compute,
+            stage: PsoStage::Cs, input: Some(4), run: 5, worker: 6, sequence: 7,
+        }
+    }
+
+    #[test]
+    fn pso_scope_is_thread_local_and_restored_on_unwind() {
+        let outer = sample_pso();
+        with_pso_context(outer, || {
+            std::thread::spawn(|| assert_eq!(PSO.get(), None)).join().unwrap();
+            let inner = PsoContext { id: 8, ..outer };
+            let result = std::panic::catch_unwind(|| with_pso_context(inner, || {
+                assert_eq!(PSO.get(), Some(inner));
+                panic!("test");
+            }));
+            assert!(result.is_err());
+            assert_eq!(PSO.get(), Some(outer));
+        });
+        assert_eq!(PSO.get(), None);
+    }
+
     #[test]
     fn unhandled_report_uses_no_heap_and_preserves_crash_evidence() {
         // The hook, crash handle and title output are process-wide.
@@ -1607,6 +1694,11 @@ mod report_tests {
             std::fs::remove_file(path).unwrap();
             assert!(output.status.success(), "{output:?}");
             assert!(log.contains("larp: unhandled exception 0xc0000005 at "));
+            let evidence = format!("  {}", sample_pso());
+            // The emergency stack and heap branches stay minimal.
+            assert_eq!(log.matches(&evidence).count(), 3);
+            assert!(log.find("larp: unhandled exception").unwrap() < log.find(&evidence).unwrap());
+            assert!(log.find(&evidence).unwrap() < log.find("  rax ").unwrap());
             assert!(log.contains("  #0  "));
             assert!(log.contains("  title said: first\n  title said: second\n"));
             assert!(log.contains("(C++ .J = 0x8007000e thrown)"));
@@ -1640,8 +1732,10 @@ mod report_tests {
             };
             tracing::info!("before simulated native crash");
             ALLOCS.set(Some(0));
-            // SAFETY: all pointers refer to live records and context above.
-            unsafe { report_unhandled(&info) };
+            with_pso_context(sample_pso(), || {
+                // SAFETY: all pointers refer to live records and context above.
+                unsafe { report_unhandled(&info) };
+            });
             assert_eq!(ALLOCS.replace(None), Some(0), "exception {code:#x}");
         }
     }
