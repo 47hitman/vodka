@@ -214,17 +214,47 @@ pub(crate) fn run(paths: Vec<PathBuf>, out: PathBuf, check: bool, jobs: Option<u
     let mut header = format!("format {}\nsources {}\n", key::MANIFEST_FORMAT, key::SOURCES_DIGEST);
     let mut population = None;
     let mut files = Vec::new();
+    let exe = std::env::current_exe()?;
+    let worker_jobs = (jobs / TranslationProfile::ALL.len()).max(2);
+    let mut children = Vec::with_capacity(TranslationProfile::ALL.len());
     for profile in TranslationProfile::ALL {
         let name = profile.name();
-        let status = Command::new(std::env::current_exe()?)
+        match Command::new(&exe)
             .args(["shader-manifest", "--check", "--worker", name, "--jobs"])
-            .arg(jobs.to_string())
+            .arg(worker_jobs.to_string())
             .arg("--out")
             .arg(&scratch)
             .arg("--")
             .args(&paths)
-            .status()?;
-        ensure!(status.success(), "profile check failed for {name}");
+            .spawn()
+        {
+            Ok(child) => children.push((name, child)),
+            Err(err) => {
+                for (_, mut child) in children {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                return Err(err).with_context(|| format!("spawning worker for {name}"));
+            }
+        }
+    }
+    let mut failed = None;
+    for (name, mut child) in children {
+        match child.wait() {
+            Ok(status) if status.success() => {}
+            Ok(_) if failed.is_none() => failed = Some(anyhow::anyhow!("profile check failed for {name}")),
+            Ok(_) => {}
+            Err(err) if failed.is_none() => {
+                failed = Some(anyhow::Error::new(err).context(format!("waiting for worker {name}")))
+            }
+            Err(_) => {}
+        }
+    }
+    if let Some(err) = failed {
+        return Err(err);
+    }
+    for profile in TranslationProfile::ALL {
+        let name = profile.name();
         let path = scratch.join(format!("{name}.tsv"));
         let settings = fs::read_to_string(sidecar(&path, ".settings"))?;
         let (sources, text) = settings.split_once('\n').context("missing settings")?;
