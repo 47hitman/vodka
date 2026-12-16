@@ -699,9 +699,15 @@ mod tests {
     fn nvidia_versions_come_from_the_umd_version() {
         // 32.0.15.7216
         let umd = (32u64 << 48) | (15 << 16) | 7216;
-        assert_eq!(nvidia_version(umd), (572, 16));
+        assert_eq!(nvidia_version(umd), Some((572, 16)));
         // 32.0.16.2147 → 621.47
-        assert_eq!(nvidia_version((32u64 << 48) | (16 << 16) | 2147), (621, 47));
+        assert_eq!(
+            nvidia_version((32u64 << 48) | (16 << 16) | 2147),
+            Some((621, 47))
+        );
+        assert_eq!(nvidia_version(0), None);
+        assert_eq!(nvidia_version((15 << 16) | 7242), None);
+        assert_eq!(nvidia_version((32u64 << 48) | (15 << 16) | 10000), None);
     }
 
     #[test]

@@ -293,6 +293,8 @@ mod tests {
             logical_cores: 8,
             os: String::new(),
             driver: None,
+            driver_version: None,
+            additional_adapters: vec![],
         }
     }
 

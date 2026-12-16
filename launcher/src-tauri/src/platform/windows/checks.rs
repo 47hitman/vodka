@@ -83,59 +83,20 @@ pub(crate) fn elevated_powershell(script: &str) -> Result<()> {
 }
 #[cfg(windows)]
 pub(crate) fn facts() -> Facts {
-    use windows::Win32::{
-        Graphics::Dxgi::{
-            CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-            IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIFactory6,
-        },
-        System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX},
-    };
-    use windows::core::Interface;
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     let mut facts = Facts::default();
-    // SAFETY: plain DXGI queries; the descriptors are filled by DXGI.
-    unsafe {
-        if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
-            let mut adapters: Vec<IDXGIAdapter1> = Vec::new();
-            if let Ok(f6) = factory.cast::<IDXGIFactory6>() {
-                let mut i = 0;
-                while let Ok(a) = f6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
-                    i,
-                    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
-                ) {
-                    adapters.push(a);
-                    i += 1;
-                }
-            } else {
-                let mut i = 0;
-                while let Ok(a) = factory.EnumAdapters1(i) {
-                    adapters.push(a);
-                    i += 1;
-                }
-            }
-            let hardware: Vec<_> = adapters
-                .into_iter()
-                .filter_map(|a| a.GetDesc1().ok().map(|d| (a, d)))
-                .filter(|(_, d)| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
-                // Real GPUs only: virtual display adapters (Parsec, remote
-                // desktop) have no video memory and are no choice for a game.
-                .filter(|(_, d)| {
-                    d.DedicatedVideoMemory > 0 || matches!(d.VendorId, 0x10de | 0x1002 | 0x8086)
-                })
-                .collect();
-            facts.adapters = hardware.len();
-            if let Some((adapter, desc)) = hardware.first() {
-                facts.gpu = String::from_utf16_lossy(&desc.Description)
-                    .trim_end_matches('\0')
-                    .to_owned();
-                facts.vendor = desc.VendorId;
-                facts.vram_gb = desc.DedicatedVideoMemory as f64 / (1u64 << 30) as f64;
-                if desc.VendorId == 0x10de
-                    && let Ok(umd) = adapter.CheckInterfaceSupport(&IDXGIDevice::IID)
-                {
-                    facts.nvidia_driver = Some(nvidia_version(umd as u64));
-                }
-            }
+    let adapters = super::hardware::adapters();
+    facts.adapters = adapters.len();
+    if let Some(card) = adapters.into_iter().next() {
+        facts.gpu = card.gpu;
+        facts.vendor = card.vendor;
+        facts.vram_gb = card.vram as f64 / (1u64 << 30) as f64;
+        if card.vendor == 0x10de {
+            facts.nvidia_driver = card.umd.and_then(nvidia_version);
         }
+    }
+    // SAFETY: GlobalMemoryStatusEx fills the sized memory structure.
+    unsafe {
         let mut memory = MEMORYSTATUSEX {
             dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
             ..Default::default()
@@ -149,11 +110,15 @@ pub(crate) fn facts() -> Facts {
 
 /// NVIDIA's version from the user-mode driver version `a.b.c.d` (e.g.
 /// 32.0.15.7216 → 572.16): the last digit of `c` and the four of `d`.
-pub(crate) fn nvidia_version(umd: u64) -> (u32, u32) {
+pub(crate) fn nvidia_version(umd: u64) -> Option<(u32, u32)> {
     let c = ((umd >> 16) & 0xffff) as u32;
     let d = (umd & 0xffff) as u32;
+    // Only decode a complete version whose suffix fits the five-digit scheme.
+    if umd >> 48 == 0 || c % 10 == 0 || d > 9999 {
+        return None;
+    }
     let joined = (c % 10) * 10000 + d;
-    (joined / 100, joined % 100)
+    Some((joined / 100, joined % 100))
 }
 
 /// The oldest NVIDIA driver the Setup tab is happy with.
