@@ -683,6 +683,14 @@ fn setup_launcher(app: &AppHandle) -> Result<()> {
 }
 
 fn main() {
+    #[cfg(windows)]
+    if std::env::args_os().nth(1).as_deref() == Some("--playtest-plan".as_ref()) {
+        if let Err(error) = process::export_playtest_plan() {
+            eprintln!("{error:#}");
+            std::process::exit(2);
+        }
+        return;
+    }
     #[cfg(all(target_os = "linux", not(test)))]
     if platform::lease::monitor_requested() {
         platform::lease::monitor().expect("Monitoring the runner lease");
