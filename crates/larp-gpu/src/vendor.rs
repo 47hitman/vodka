@@ -211,6 +211,12 @@ impl HostPolicy {
             (None, "n/a")
         };
         let setting = |key: &str| read(key).ok();
+        // Native AMD remains opt-in. Pool layout also checks both hardware tiers.
+        let tiled_alias_allowed = match setting("LARP_ALIAS_TILED").as_deref().map(str::trim) {
+            Some("0") => false,
+            Some("1") => !wine,
+            _ => !amd && !wine,
+        };
         Self {
             translator: TranslatorPolicy::resolve(wine, amd && !wine, family, &read),
             translation_supported: match vendor {
@@ -235,8 +241,7 @@ impl HostPolicy {
             radeon_descriptor_holds: amd,
             cbv_stride_word: amd,
             tiles_after_copies: new_tiles_after_copies(amd, setting("LARP_TILES_AFTER_COPIES").as_deref()),
-            // Measured only on native NVIDIA. Preserve the existing Intel/other path.
-            tiled_alias_allowed: !amd && !wine,
+            tiled_alias_allowed,
             whole_buffers: setting("LARP_WINE_NO_SPARSE").map_or(nvidia_wine, |v| v.trim() != "0"),
             limit_pager_budget: nvidia_wine,
             drop_unbuilt_rt: drop_unbuilt_for(amd, setting("LARP_DROP_UNBUILT_RT").as_deref()),
@@ -427,6 +432,10 @@ pub(crate) fn init(
         publish_translator_facts(&policy, wave, None);
         policy.bvh_fences = emit::bvh_fences_enabled();
         policy.log();
+        if let Ok(value) = std::env::var("LARP_ALIAS_TILED") {
+            tracing::info!(LARP_ALIAS_TILED = %value.trim(), allowed = policy.tiled_alias_allowed,
+                "alias pool: tiled layout policy before heap and tiled resource tier checks");
+        }
         policy
     })
 }
@@ -683,6 +692,22 @@ mod tests {
                         (key == "LARP_RT_COMPACT_PREBUILT").then(|| value.to_owned()).ok_or(VarError::NotPresent)
                     });
                     assert_eq!(p.compact_prebuilt_rt, expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tiled_alias_requires_explicit_native_radeon_opt_in() {
+        for (pci, id) in [(AMD, 0x73df), (NVIDIA, 0x2684)] {
+            for wine in [false, true] {
+                let default = pci == NVIDIA && !wine;
+                assert_eq!(defaults(pci, id, wine).tiled_alias_allowed, default);
+                for (value, expected) in [(" 1 ", !wine), ("0", false), ("unknown", default)] {
+                    let p = HostPolicy::detect(Vendor::from(pci), id, "", wine, || None, |key| {
+                        (key == "LARP_ALIAS_TILED").then(|| value.to_owned()).ok_or(VarError::NotPresent)
+                    });
+                    assert_eq!(p.tiled_alias_allowed, expected);
                 }
             }
         }

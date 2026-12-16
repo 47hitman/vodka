@@ -9,8 +9,8 @@
 //! microseconds.
 //!
 //! Local copies use separate heaps for GPU-owned and uploaded buffers.
-//! A resource's private COM tag owns its range until the last reference
-//! goes away. A reused range gets a GPU clear before any uploads or reads.
+//! A resource's private COM tag retires its range on final release. After
+//! outstanding submissions finish, reuse starts with a GPU clear before any reads or uploads.
 //! Shared buffers and the opt-out path only place into fresh ranges.
 //! Larger copies and failed placements fall back to committed buffers.
 //! Growth stays within twice the live bytes plus [`SLACK`] ([`may_grow`]).
@@ -317,8 +317,10 @@ fn reuse_capacity(tight: bool) -> u64 {
     if tight { 4 << 20 } else { 8 << 20 }
 }
 
-fn gate_growth(explicit: bool, tight: bool, over: bool) -> bool {
-    explicit || (tight && over)
+// Refusing a slab sends each buffer to a separate committed allocation,
+// which can cost more memory than growing even on a tight budget.
+fn growth_allowed(explicit: bool, cap: u64, may_grow: impl FnOnce(u64) -> bool) -> bool {
+    !explicit || may_grow(cap)
 }
 
 impl<H> ReuseSlabs<H> {
@@ -434,7 +436,7 @@ const SLOT_TAG_GUID: GUID = GUID::from_u128(0x5a91_6b22_1939_4f86_a8da_561b_e265
 struct SlotTag<H: 'static> {
     methods: &'static IUnknown_Vtbl,
     refs: AtomicU32,
-    _slot: Slot<H>,
+    slot: Slot<H>,
 }
 
 impl<H: Send + Sync> SlotTag<H> {
@@ -443,7 +445,7 @@ impl<H: Send + Sync> SlotTag<H> {
     };
 
     fn unknown(slot: Slot<H>) -> IUnknown {
-        let tag = Box::new(Self { methods: &Self::METHODS, refs: AtomicU32::new(1), _slot: slot });
+        let tag = Box::new(Self { methods: &Self::METHODS, refs: AtomicU32::new(1), slot });
         // SAFETY: repr(C) with the IUnknown vtable first, one owned reference.
         unsafe { IUnknown::from_raw(Box::into_raw(tag).cast()) }
     }
@@ -475,7 +477,10 @@ impl<H: Send + Sync> SlotTag<H> {
         let left = unsafe { &*this.cast::<Self>() }.refs.fetch_sub(1, AcqRel) - 1;
         if left == 0 {
             // SAFETY: last reference to the Box allocated by unknown.
-            drop(unsafe { Box::from_raw(this.cast::<Self>()) });
+            let tag = unsafe { Box::from_raw(this.cast::<Self>()) };
+            // Slot owns both the range and the heap. A new copy-queue clear
+            // must wait for every submission that could still use these bytes.
+            crate::host::retire(tag.slot);
         }
         left
     }
@@ -589,7 +594,7 @@ pub(crate) fn log_mode() {
 fn local_place(size: u64, kind: Kind) -> Option<(ID3D12Heap, u64, Placed)> {
     let kind = if bins_enabled() { kind } else { Kind::Legacy };
     let gate = budget_gate_enabled();
-    place_owned(&SLABS, size, enabled(), kind, |cap| !gate || crate::cardmem::may_grow(cap), |cap| make(false, cap))
+    place_owned(&SLABS, size, enabled(), kind, |cap| growth_allowed(gate, cap, crate::cardmem::may_grow), |cap| make(false, cap))
 }
 
 fn place_owned<H: Clone>(
@@ -611,7 +616,7 @@ fn reuse_buffer(size: u64, pool: PoolKind) -> Option<(ID3D12Resource, Placed)> {
     let tight = crate::cardmem::tight_budget();
     let slot = REUSE_SLABS.allocate(
         pool, size, reuse_capacity(tight), !matches!(ZERO_SOURCE.get(), Some(None)),
-        |cap| !gate_growth(budget_gate_enabled(), tight, tight && over_budget()) || crate::cardmem::may_grow(cap),
+        |cap| growth_allowed(budget_gate_enabled(), cap, crate::cardmem::may_grow),
         |cap| make(false, cap),
     )?;
     let needs_zero = slot.needs_zero;
@@ -861,25 +866,31 @@ mod tests {
     }
 
     #[test]
-    fn tight_budget_over_budget_gates_new_heap_growth() {
+    fn budget_gate_only_checks_new_heap_growth() {
         let slabs = reusable(|| true);
         for tight in [false, true] {
             let cap = reuse_capacity(tight);
             assert_eq!(cap, if tight { 4 << 20 } else { 8 << 20 });
-            for over in [false, true] {
-                for explicit in [false, true] {
-                    let hit = slabs.allocate(PoolKind::Owned, ALIGN, cap, true,
-                        |_| !gate_growth(explicit, tight, over), Some);
-                    assert_eq!(hit.is_some(), !explicit && !(tight && over));
-                    if let Some(hit) = hit {
-                        let more = slabs.allocate(PoolKind::Owned, ALIGN, cap, true,
-                            |_| unreachable!(), |_| unreachable!()).unwrap();
-                        assert_eq!(more.heap_id, hit.heap_id);
-                    }
-                    assert_eq!(slabs.counts.reserved.load(Relaxed), 0);
-                }
-            }
+            let first = slabs.allocate(PoolKind::Owned, ALIGN, cap, true,
+                |n| growth_allowed(true, n, |bytes| bytes == cap), Some).unwrap();
+            let more = slabs.allocate(PoolKind::Owned, ALIGN, cap, true,
+                |_| unreachable!(), |_| unreachable!()).unwrap();
+            assert_eq!(more.heap_id, first.heap_id);
+            drop((first, more));
+            assert_eq!(slabs.counts.reserved.load(Relaxed), 0);
         }
+    }
+
+    #[test]
+    fn tight_over_budget_still_grows_unless_explicitly_gated() {
+        let slabs = reusable(|| true);
+        let cap = reuse_capacity(true);
+        let allocate = |explicit| slabs.allocate(PoolKind::Owned, ALIGN, cap, true,
+            |n| growth_allowed(explicit, n, |_| false), Some);
+        assert!(allocate(true).is_none());
+        let first = allocate(false).unwrap();
+        assert_eq!(first.heap, 4 << 20);
+        assert_eq!(slabs.counts.reserved.load(Relaxed), first.heap);
     }
 
     #[test]

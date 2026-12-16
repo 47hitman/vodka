@@ -1637,7 +1637,7 @@ static MAP: std::sync::RwLock<Option<Structures>> = std::sync::RwLock::new(None)
 static UNCOMPACTED: AtomicU64 = AtomicU64::new(0);
 
 fn uncompacted(g: &Generation) -> bool {
-    !g.top && !g.updatable && g.compactable && g.lease.as_ref().is_some_and(|l| !l.title)
+    !g.top && !g.updatable && g.compactable && g.lease.is_some()
         && if g.refitted { g.updated.is_some() } else { g.compacted.is_some() }
 }
 
@@ -2505,7 +2505,7 @@ fn slabs() -> std::sync::MutexGuard<'static, Slabs> {
 /// submissions in flight have run (`crate::host::retire`).
 struct Lease {
     slab: u64,
-    /// A fallback for a title allocation, never a prebuilt copy candidate.
+    /// A fallback for a title allocation. Keep this classification across compaction.
     title: bool,
     at: u64,
     len: u64,
@@ -3833,8 +3833,8 @@ fn compaction_map() -> Option<std::sync::RwLockReadGuard<'static, Option<Structu
 
 /// Bound the walk as well as the copy count. Continue after the last name
 /// inspected so a large stable map or a failing allocation cannot starve
-/// later entries. Only integer identities escape this first inspection.
-fn candidates(most: usize) -> Vec<(u64, u64, u64)> {
+/// later entries. Only scalar values escape this first inspection.
+fn candidates(most: usize) -> Vec<(u64, u64, u64, bool)> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut found = Vec::new();
     if most == 0 {
@@ -3847,8 +3847,8 @@ fn candidates(most: usize) -> Vec<(u64, u64, u64)> {
     let mut next = start;
     for (&name, v) in m.range(start..).chain(m.range(..start)).take(most.max(1024)) {
         next = name.wrapping_add(1);
-        if let Some((_, size)) = candidate(v, active.get(&name)) {
-            found.push((name, v.build, size));
+        if let Some((old, size)) = candidate(v, active.get(&name)) {
+            found.push((name, v.build, size, old.title));
             if found.len() == most {
                 break;
             }
@@ -3872,7 +3872,7 @@ fn claim_compactions(
     for &(name, from_build, size, ref new) in taken {
         let Some(v) = m.get(&name).filter(|v| v.build == from_build) else { continue };
         let Some((old, now)) = candidate(v, active.get(&name)) else { continue };
-        if now != size || size > new.len {
+        if now != size || size > new.len || old.title != new.title {
             continue;
         }
         let disjoint = disjoint_copy(old.gpu, old.len, new.gpu, new.len);
@@ -3888,9 +3888,9 @@ fn claim_compactions(
 
 fn compact_prebuilt(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
     let mut taken = Vec::new();
-    for (name, build, size) in candidates(compact_most()) {
+    for (name, build, size, title) in candidates(compact_most()) {
         // May allocate a new slab. Never hold MAP or COPY_ACCESS here.
-        let Some(new) = Lease::take(size, false) else {
+        let Some(new) = Lease::take(size, title) else {
             ABANDONED.fetch_add(1, Ordering::Relaxed);
             break;
         };
@@ -8556,10 +8556,11 @@ mod prebuilt_tests {
     }
 
     #[test]
-    fn updatable_and_title_named_structures_are_not_eligible() {
+    fn updatable_top_and_noncompactable_structures_are_not_eligible() {
         with_slabs(|device| {
             for (title, updatable, top, compactable) in [
-                (true, false, false, true), (false, true, false, true),
+                (true, true, false, true), (false, true, false, true),
+                (true, false, true, true), (true, false, false, false),
                 (false, false, true, true), (false, false, false, false),
             ] {
                 let mut s = source(lease(device, 1024, title));
@@ -8620,7 +8621,8 @@ mod prebuilt_tests {
             let newer = record(source(lease(device, 1024, true)));
             newer.submit();
             first.submit();
-            check_count(0);
+            check_count(1);
+            assert!(current(NAME).unwrap().lease.as_ref().unwrap().title);
             let removed = gone(map().as_mut().unwrap(), NAME);
             drop(removed);
             check_count(0);
@@ -8628,8 +8630,12 @@ mod prebuilt_tests {
     }
 
     fn with_copy(test: impl FnOnce(ListAccess, Vec<Arc<Compaction>>)) {
+        with_slab_copy(false, test);
+    }
+
+    fn with_slab_copy(title: bool, test: impl FnOnce(ListAccess, Vec<Arc<Compaction>>)) {
         with_slabs(|device| {
-            let mut s = source(lease(device, 1024, false));
+            let mut s = source(lease(device, 1024, title));
             assert!(ranges().is_none(), "standalone test without a runtime positions pool");
             s.range = Some(Arc::new(Range { at: 64, len: 48, triangles: 1, array: false, span: None }));
             let mut v = Versions::<Structure>::new();
@@ -8645,8 +8651,9 @@ mod prebuilt_tests {
             }
             check_count(1);
             let mut access = ListAccess::new(2);
-            let new = lease(device, 512, false);
-            assert!(candidates(64).contains(&(NAME, build, 512)));
+            let found = candidates(64);
+            assert_eq!(found, [(NAME, build, 512, title)]);
+            let new = lease(device, found[0].2, found[0].3);
             assert!(claim_compactions(&mut access, &[(NAME, build, 256, new.clone())]).is_empty());
             assert!(claim_compactions(&mut access, &[(NAME, build + 1, 512, new.clone())]).is_empty());
             let copies = claim_compactions(&mut access, &[(NAME, build, 512, new)]);
@@ -8659,6 +8666,19 @@ mod prebuilt_tests {
             drop(removed);
             check_count(0);
             assert!(!COPY_ACCESS.lock().unwrap().contains_key(&NAME));
+        });
+    }
+
+    #[test]
+    fn compacted_title_spill_keeps_its_lease_class_and_accounting() {
+        with_slab_copy(true, |_access, copies| {
+            assert!(uncompacted(&current(NAME).unwrap()));
+            assert_eq!(memory().title_in_slabs, 1024 + 512);
+            drop(Landed(copies));
+            let landed = current(NAME).unwrap();
+            assert!(landed.lease.as_ref().unwrap().title);
+            assert_eq!(memory().title_in_slabs, 512);
+            check_count(0);
         });
     }
 
