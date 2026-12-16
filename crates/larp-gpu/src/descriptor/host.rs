@@ -2214,7 +2214,24 @@ impl HostHeap {
     /// size, whose reads past it return zeros instead of reaching whatever
     /// the host placed after the buffer.
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
+        self.raw_at_fast(index, buffer, offset, len, true, true);
+    }
+
+    /// For a freshly allocated dynamic view slot. A direct write leaves the
+    /// shadow stale: every future copy_slot or copy_bundle source needs
+    /// write_shadow. Without keep_in_slot the list must already hold the
+    /// buffer through GPU completion, including on cache hits.
+    pub(crate) fn raw_at_fast(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        offset: u64,
+        len: u64,
+        write_shadow: bool,
+        keep_in_slot: bool,
+    ) {
         let Some(host) = host() else { return };
+        debug_assert!(!self.sampler && index.wrapping_sub(self.dynamic_base) < self.dynamic);
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: DXGI_FORMAT_R32_TYPELESS,
@@ -2229,11 +2246,22 @@ impl HostHeap {
                 },
             },
         };
-        crate::byteviews::srv(&host.device, buffer, &desc, 4, self.write_cpu(index));
-        self.publish_slot(index);
+        // Both heaps accept SRV creation via a CPU handle. Only the CPU-only
+        // shadow is a valid source for CopyDescriptors(Simple).
+        write_raw_srv(
+            self.cpu(index),
+            self.shadow.as_ref().filter(|_| write_shadow).map(|s| s.at(index)),
+            |at| crate::byteviews::srv(&host.device, buffer, &desc, 4, at),
+            publish_view_descriptor,
+        );
         self.set_shift(index, 0);
         self.set_slot_shape(index, 11);
-        self.keep_shown(index, buffer);
+        if keep_in_slot {
+            self.keep_shown(index, buffer);
+        } else {
+            #[cfg(feature = "diagnostics")]
+            crate::host::shown_after_let_go(buffer, index, "kept by list state");
+        }
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -3473,6 +3501,19 @@ impl StagedTarget<'_> {
     fn publish(self, shape: u8) {
         publish_view_descriptor(self.visible, self.shadow.at(self.index));
         write_slot_shape(self.shifts, self.index, shape);
+    }
+}
+
+#[inline]
+fn write_raw_srv(
+    visible: D3D12_CPU_DESCRIPTOR_HANDLE,
+    shadow: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    create: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE),
+    publish: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE),
+) {
+    create(shadow.unwrap_or(visible));
+    if let Some(src) = shadow {
+        publish(visible, src);
     }
 }
 
@@ -5496,6 +5537,49 @@ pub(super) fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raw_srv_writes_visible_directly_or_publishes_from_shadow() {
+        use std::cell::Cell;
+        let visible = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 };
+        let shadow = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 1 };
+        let slots = [Cell::new(0), Cell::new(0)];
+        write_raw_srv(visible, None, |at| slots[at.ptr].set(1), |_, _| panic!("unexpected copy"));
+        assert_eq!((slots[0].get(), slots[1].get()), (1, 0));
+        write_raw_srv(visible, Some(shadow), |at| slots[at.ptr].set(2), |dst, src| {
+            assert_eq!((dst.ptr, src.ptr), (visible.ptr, shadow.ptr));
+            slots[dst.ptr].set(slots[src.ptr].get());
+        });
+        assert_eq!((slots[0].get(), slots[1].get()), (2, 2));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an isolated D3D12 device"]
+    fn raw_at_fast_direct_skips_shadow_and_slot_keep_while_shadow_populates_for_bundle() {
+        use std::sync::atomic::Ordering::Acquire;
+        let heap = crate::descriptor::test_view_heap();
+        let host = heap.host().expect("D3D12 view heap");
+        let buffer = host.strides_buffer().unwrap();
+        let first = host.dynamic(5).unwrap();
+        let held = |index: u32| {
+            let bit = index - host.dynamic_base;
+            let marked = host.kept_dynamic[bit as usize / 64].load(Acquire) & (1u64 << (bit % 64)) != 0;
+            let kept = host.kept[index as usize].lock().unwrap();
+            assert_eq!(marked, kept.is_some());
+            kept.as_ref() == Some(buffer)
+        };
+        host.raw_at_fast(first, buffer, 0, 16, false, false);
+        host.raw_at_fast(first + 1, buffer, 16, 16, true, false);
+        host.raw_at(first + 2, buffer, 32, 16);
+        assert!(!held(first) && !held(first + 1) && held(first + 2));
+        host.copy_bundle(first + 3, &[first + 1, first + 2]);
+        for index in first..first + 5 {
+            assert_eq!((host.slot_shift(index), host.slot_shape(index)), (0, 11));
+        }
+        host.release(first, 5);
+        assert!(!held(first + 2));
+    }
 
     #[test]
     fn remake_batch_dedups_identical_tex_desc_srvs() {
