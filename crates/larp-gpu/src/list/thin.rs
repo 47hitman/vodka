@@ -167,7 +167,7 @@ unsafe fn com_release(ptr: This) {
     release(ptr);
 }
 
-fn release_refs(refs: Vec<usize>) {
+fn release_refs(refs: impl IntoIterator<Item = usize>) {
     for ptr in refs {
         // SAFETY: every entry came from `Front::retain`, which called `com_add_ref`.
         unsafe { com_release(ptr as This) };
@@ -181,6 +181,57 @@ pub(crate) fn empty_lists_elided() -> u64 {
     EMPTY_LISTS_ELIDED.load(Relaxed)
 }
 
+const RETAIN_SLOTS: usize = 32;
+
+/// Non-owning membership index. Pins move to Inner at each handover and
+/// cannot be released while the front is still open. Never evict a key:
+/// a collision or overflow must not acquire a second pin.
+#[derive(Default)]
+struct Retained {
+    slots: [usize; RETAIN_SLOTS],
+    overflow: Option<Box<crate::host::FastSet<usize>>>,
+    overflow_active: bool,
+}
+
+impl Retained {
+    #[inline]
+    fn insert(&mut self, addr: usize) -> bool {
+        debug_assert_ne!(addr, 0);
+        if self.overflow_active {
+            return self.overflow.as_mut().expect("active overflow set").insert(addr);
+        }
+        let start = addr >> 5;
+        for i in 0..RETAIN_SLOTS {
+            let slot = &mut self.slots[(start + i) & (RETAIN_SLOTS - 1)];
+            if *slot == addr {
+                return false;
+            }
+            if *slot == 0 {
+                *slot = addr;
+                return true;
+            }
+        }
+        let set = self.overflow.get_or_insert_with(|| Box::new(crate::host::FastSet::default()));
+        set.clear();
+        set.extend(self.slots);
+        set.insert(addr);
+        self.overflow_active = true;
+        true
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.slots = [0; RETAIN_SLOTS];
+        self.overflow_active = false;
+        if let Some(set) = &mut self.overflow {
+            set.clear();
+            if set.capacity() > 512 {
+                self.overflow = None;
+            }
+        }
+    }
+}
+
 /// What a title list keeps: the recording being written and its words not
 /// handed over yet.
 #[derive(Default)]
@@ -191,9 +242,7 @@ pub(super) struct Front {
     /// by `words` that have been `AddRef`d on the title thread and will move
     /// into [`Recording`]'s `inner.refs` at [`Self::hand_over`].
     refs: Vec<usize>,
-    /// Last object retained for this recording (avoids redundant atomics on
-    /// repeated binds of the same PSO/heap).
-    last_ref: usize,
+    retained: Retained,
     /// Any command whose translation could be observed outside this list.
     has_work: bool,
     /// Even a state-only prefix can have external work recorded on its back.
@@ -221,13 +270,20 @@ impl Front {
             return;
         }
         let addr = ptr as usize;
-        if addr == self.last_ref {
+        if !self.retained.insert(addr) {
             return;
         }
         // SAFETY: title is actively passing this COM pointer into a list call.
         unsafe { com_add_ref(ptr) };
         self.refs.push(addr);
-        self.last_ref = addr;
+    }
+
+    fn clear_refs(&mut self) {
+        self.retained.clear();
+        release_refs(self.refs.drain(..));
+        if self.refs.capacity() > 512 {
+            self.refs = Vec::new();
+        }
     }
 
     /// Lets go of the recording there is: one never submitted is not run
@@ -247,11 +303,7 @@ impl Front {
             }
         }
         self.words.clear();
-        self.last_ref = 0;
-        let refs = std::mem::take(&mut self.refs);
-        if !refs.is_empty() {
-            release_refs(refs);
-        }
+        self.clear_refs();
     }
 
     /// Begins a recording, with `pipeline` bound.
@@ -324,15 +376,14 @@ impl Front {
             std::mem::replace(&mut self.words, take_word_buf())
         };
         let word_count = words.len() as u64;
-        let refs = std::mem::take(&mut self.refs);
         let schedule = {
             let mut inner = held(&recording.inner);
             inner.chunks.push(words);
             inner.advance_by(&recording.handed_words, word_count);
             inner.advance(&recording.handed);
-            if !refs.is_empty() {
-                inner.refs.extend(refs);
-            }
+            // Keep the front's allocation warm. Membership spans chunks,
+            // including pins that are now owned by the translator.
+            inner.refs.append(&mut self.refs);
             let newly_scheduled = !std::mem::replace(&mut inner.scheduled, true);
             if newly_scheduled && let Some(t) = inner.trace_mut() {
                 t.queued = Some(std::time::Instant::now());
@@ -375,15 +426,15 @@ impl Front {
         // Decide before appending CLOSE, which could itself fill the chunk.
         if !self.has_work && !self.handed_any && !larp_tracy::ON && !crate::cardzones::times() {
             recording.mark_empty_done();
-            self.last_ref = 0;
             give_back_to([std::mem::take(&mut self.words)], &WORDS);
-            release_refs(std::mem::take(&mut self.refs));
+            self.clear_refs();
             EMPTY_LISTS_ELIDED.fetch_add(1, Relaxed);
             return;
         }
         // Zero arguments. Hand over once, without taking a replacement buffer.
         self.words.push(CLOSE);
         self.hand_over();
+        self.clear_refs();
     }
 }
 
@@ -1609,6 +1660,16 @@ impl Recording {
 
 impl Drop for Recording {
     fn drop(&mut self) {
+        self.retire_back(&BACKS);
+        // A partial recording can still refer to its words while close flushes it.
+        let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        give_back(inner.take_all());
+        release_refs(inner.refs.drain(..));
+    }
+}
+
+impl Recording {
+    fn retire_back(&mut self, pools: &[Mutex<Vec<usize>>; 2]) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
         if inner.back != 0 {
             // FG inputs are keyed by the translated back, never the front.
@@ -1624,37 +1685,21 @@ impl Drop for Recording {
             super::release_back(inner.back as This);
             let pool = usize::from(compute_for(self.kind));
             let keep = {
-                let mut backs = held(&BACKS[pool]);
+                let mut backs = held(&pools[pool]);
                 (backs.len() < BACKS_MOST).then(|| backs.push(inner.back)).is_some()
             };
             if !keep {
                 // SAFETY: `back_list` made it with `Box::into_raw`; nobody uses it.
                 unsafe { drop(Box::from_raw(inner.back as *mut List)) };
             }
-        }
-        // A partial recording can still refer to its words while close flushes it.
-        give_back(inner.take_all());
-        let refs = std::mem::take(&mut inner.refs);
-        if !refs.is_empty() {
-            release_refs(refs);
+            inner.back = 0;
         }
     }
 }
 
-/// A list of ours, closed (opened by its stream's first call, a reset).
-/// One kept is taken only if its host list is of the type `kind`'s queue
-/// takes ([`compute_for`]).
+/// Cached shells have no host. RESET will acquire one on the translator.
 fn back_list(kind: u32) -> This {
-    let compute = compute_for(kind);
-    let kept = {
-        let mut backs = held(&BACKS[usize::from(compute)]);
-        let at = backs.iter().rposition(|&back| {
-            // SAFETY: a list of ours nobody uses.
-            let list = unsafe { super::recording(back as This) };
-            list.host.as_ref().is_some_and(|host| host.compute == compute)
-        });
-        at.map(|at| backs.swap_remove(at))
-    };
+    let kept = held(&BACKS[usize::from(compute_for(kind))]).pop();
     if let Some(back) = kept {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
@@ -4071,6 +4116,116 @@ mod elision_tests {
     // stores the initial pointer, so no device or pipeline is needed.
     static HEADER: Table<3> = Table(object::missing_table::<{ object::PIPELINE }, 3>());
 
+    // Force all objects to hash to the same slot, even before overflow.
+    #[repr(C, align(1024))]
+    struct Counted {
+        object: Object,
+        adds: AtomicUsize,
+        releases: AtomicUsize,
+    }
+
+    impl Counted {
+        fn new() -> Self {
+            extern "system" fn add(ptr: This) -> u32 {
+                // SAFETY: this table belongs only to Counted, whose first field is Object.
+                unsafe { &*ptr.cast::<Counted>() }.adds.fetch_add(1, Relaxed);
+                object::add_ref(ptr)
+            }
+            extern "system" fn release(ptr: This) -> u32 {
+                // SAFETY: the test keeps the object alive through the last release.
+                unsafe { &*ptr.cast::<Counted>() }.releases.fetch_add(1, Relaxed);
+                object::release(ptr)
+            }
+            static TABLE: Table<3> = Table([std::ptr::null(), add as *const (), release as *const ()]);
+            Self { object: Object::new(&TABLE), adds: 0.into(), releases: 0.into() }
+        }
+
+        fn check(&self, adds: usize, releases: usize) {
+            assert_eq!((self.adds.load(Relaxed), self.releases.load(Relaxed)), (adds, releases));
+        }
+    }
+
+    #[test]
+    fn retain_once_across_collisions_overflow_handover_and_completion() {
+        let objects: Vec<_> = (0..65).map(|_| Counted::new()).collect();
+        let mut front = Front::default();
+        front.begin(0, std::ptr::null());
+        let recording = front.recording.clone().unwrap();
+        held(&recording.inner).scheduled = true;
+        for object in &objects[..RETAIN_SLOTS] {
+            front.retain(&object.object);
+            front.retain(&objects[0].object);
+        }
+        assert!(front.retained.overflow.is_none());
+        let buffer = front.refs.as_ptr();
+        front.hand_over();
+        assert!(front.refs.is_empty());
+        assert_eq!(front.refs.as_ptr(), buffer);
+        assert_eq!(held(&recording.inner).refs.len(), RETAIN_SLOTS);
+        for object in objects.iter().rev().chain(&objects) {
+            front.retain(&object.object);
+        }
+        assert!(front.retained.overflow_active && front.retained.overflow.is_some());
+        front.close();
+        assert!(
+            !front.retained.overflow_active
+                && front.retained.overflow.as_ref().is_some_and(|set| set.is_empty())
+                && front.retained.slots == [0; RETAIN_SLOTS]
+        );
+        for object in &objects {
+            object.check(1, 0);
+        }
+        assert!(recording.run(false).is_none());
+        for object in &objects {
+            object.check(1, 1);
+        }
+        drop(front);
+        drop(recording);
+        for object in &objects {
+            object.check(1, 1);
+        }
+    }
+
+    #[test]
+    fn retain_resets_on_abandon_elision_and_drop() {
+        let (a, b) = (Counted::new(), Counted::new());
+        let mut front = Front::default();
+        front.begin(0, std::ptr::null());
+        let abandoned = front.recording.clone().unwrap();
+        held(&abandoned.inner).scheduled = true;
+        front.retain(&a.object);
+        front.hand_over();
+        front.retain(&b.object);
+        front.retain(&a.object);
+        front.leave();
+        b.check(1, 1);
+        a.check(1, 0);
+        drop(abandoned);
+        a.check(1, 1);
+
+        front.begin(0, std::ptr::null());
+        for _ in 0..3 {
+            front.retain(&a.object);
+            front.retain(&b.object);
+        }
+        let recording = front.recording.clone().unwrap();
+        if larp_tracy::ON || crate::cardzones::times() {
+            // Reserve the job only when timestamps preclude elision.
+            held(&recording.inner).scheduled = true;
+        }
+        front.close();
+        if !recording.done() {
+            assert!(recording.run(false).is_none());
+        }
+        a.check(2, 2);
+        b.check(2, 2);
+        front.begin(0, std::ptr::null());
+        front.retain(&a.object);
+        front.retain(&a.object);
+        drop(front);
+        a.check(3, 3);
+    }
+
     #[test]
     fn state_only_recording_short_circuits_without_worker_or_host_list() {
         let pipeline = Object::new(&HEADER);
@@ -4106,7 +4261,7 @@ mod elision_tests {
         object::release(&pipeline);
         {
             let f = locked_front(this);
-            assert!(f.refs.is_empty() && f.last_ref == 0);
+            assert!(f.refs.is_empty() && f.retained.slots == [0; RETAIN_SLOTS] && f.retained.overflow.is_none());
             assert_eq!(f.words.capacity(), 0);
         }
         TLS_WORDS.with_borrow(|local| assert!(local.iter().any(|s| s.is_empty() && s.as_ptr() == storage)));
@@ -4574,14 +4729,70 @@ mod upload_tests {
         let mut recording = super::Recording::new(0);
         let addr = Box::into_raw(back) as usize;
         recording.inner.get_mut().unwrap().back = addr;
-        drop(recording);
-        // Other tests can push to BACKS too. A hostless fixture cannot be
-        // selected by back_list, and the device test runs in isolation.
-        let mut backs = super::held(&super::BACKS[usize::from(compute_for(0))]);
-        let index = backs.iter().position(|&p| p == addr).expect("back was pooled");
-        let back = backs.swap_remove(index);
+        let pools = Default::default();
+        recording.retire_back(&pools);
+        let back = super::held(&pools[usize::from(compute_for(0))]).pop().unwrap();
+        assert_eq!(back, addr);
         // SAFETY: this fixture owns the box again after removing it from BACKS.
         unsafe { Box::from_raw(back as *mut List) }
+    }
+
+    #[test]
+    fn back_overflow_returns_every_settled_lease_before_discarding_shells() {
+        let pools = Default::default();
+        for _ in 0..200 {
+            let mut recording = super::Recording::new(0);
+            let mut back = back_list_boxed(0);
+            let list = back.recorded.get_mut().unwrap();
+            assert!(list.host.is_none());
+            let lease = lease_tests::stub();
+            list.host = Some(lease.clone());
+            list.closed = true;
+            let inner = recording.inner.get_mut().unwrap();
+            inner.closed = true;
+            inner.back = Box::into_raw(back) as usize;
+            recording.retire_back(&pools);
+            // Simulate a final diagnostic borrower. Even a cached shell
+            // must relinquish the lease, eligible for IDLE at last drop.
+            assert_eq!(Arc::strong_count(&lease), 1);
+            assert!(lease.reclaimable.load(super::Relaxed));
+        }
+        let mut backs = super::held(&pools[usize::from(compute_for(0))]);
+        assert_eq!(backs.len(), super::BACKS_MOST);
+        for addr in backs.drain(..) {
+            // SAFETY: the isolated pool owns each returned shell exactly once.
+            let mut shell = unsafe { Box::from_raw(addr as *mut List) };
+            assert!(shell.recorded.get_mut().unwrap().host.is_none());
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an isolated D3D12 device and idle pool"]
+    fn back_overflow_reuses_the_same_native_list_without_an_allocator() {
+        use windows::core::Interface;
+        let pools = Default::default();
+        let host = crate::host::host().expect("D3D12 host");
+        let mut native = host.new_closed_list_for(false).unwrap();
+        let identity = native.list.as_raw();
+        for _ in 0..200 {
+            let mut recording = super::Recording::new(0);
+            let mut back = back_list_boxed(0);
+            native.open();
+            back.recorded.get_mut().unwrap().host = Some(HostLease::new(native));
+            recording.inner.get_mut().unwrap().back = Box::into_raw(back) as usize;
+            recording.abandoned.store(true, super::Relaxed);
+            recording.retire_back(&pools);
+            native = idle_list(false).expect("closed back returned to IDLE");
+            assert!(native.released() && native.untouched());
+            assert_eq!(native.list.as_raw(), identity);
+        }
+        let mut backs = super::held(&pools[0]);
+        assert_eq!(backs.len(), super::BACKS_MOST);
+        for addr in backs.drain(..) {
+            // SAFETY: this isolated pool owns each returned shell exactly once.
+            unsafe { drop(Box::from_raw(addr as *mut List)) };
+        }
     }
 
     #[test]
@@ -4613,7 +4824,7 @@ mod upload_tests {
             assert!(!host.released());
             back.recorded.get_mut().unwrap().host = Some(host);
             let mut back = drop_and_reclaim_back(back);
-            assert!(back.recorded.get_mut().unwrap().host.as_ref().unwrap().released());
+            assert!(back.recorded.get_mut().unwrap().host.is_none());
             let next = device.new_list().unwrap();
             assert_eq!(next.card_constants_at(&shadow, address, 4).unwrap(), slab);
             next.close();

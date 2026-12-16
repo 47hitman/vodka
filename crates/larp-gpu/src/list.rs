@@ -128,6 +128,8 @@ struct Recorded {
     state: crate::draw::State,
     earlier: Vec<Part>,
     gate: Vec<ValueWait>,
+    compute: bool,
+    closed: bool,
     taken: bool,
     worked: bool,
     syncs: u32,
@@ -270,19 +272,21 @@ pub(super) fn release_back(this: This) {
         earlier = std::mem::take(&mut list.earlier);
         uploads = std::mem::take(&mut list.uploads);
         gate = std::mem::take(&mut list.gate);
-        // Detach left a released spare. Otherwise the host was abandoned
-        // or ran synchronously, so its recording can be released now.
-        host = if list.taken {
-            None
-        } else {
+        // A detached host belongs solely to the flight. Otherwise this is
+        // an abandoned or synchronously completed recording. Its cut parts
+        // were settled and closed at each cut, the tail at title close.
+        if !list.taken {
             list.state.tables_done();
-            list.host.clone()
-        };
+        }
+        host = list.host.take();
+        if !list.taken && list.closed && list.state.heap_pass_owed == 0 {
+            for lease in earlier.iter().map(|part| &part.host).chain(host.iter()) {
+                lease.reclaimable.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
     }
-    // Host release and the last lease's return to IDLE must run off-lock.
-    if let Some(host) = &host {
-        host.release();
-    }
+    // Only the final borrower may join a parked close and release allocators.
+    // Do that off-lock, even when the shell will fit in BACKS.
     drop((gate, uploads, earlier, host));
 }
 
@@ -337,10 +341,10 @@ impl Detached {
 /// Mark only the lists going to the host. Lists held behind a wait may
 /// instead be discarded without ever reaching submission.
 pub(crate) fn mark_sent(lists: &[Detached], order: &[usize]) {
-    if cfg!(debug_assertions) {
-        for &i in order {
-            lists[i].host.sent.store(true, std::sync::atomic::Ordering::Relaxed);
-        }
+    // Also required in release builds: once submitted, even a closed
+    // repeat placeholder may only return via flight retirement.
+    for &i in order {
+        lists[i].host.sent.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -370,7 +374,7 @@ pub(crate) fn idle_indirect_bytes() -> [u64; 2] {
 // list until exclusive ownership is transferred back out of the pool.
 unsafe impl Send for Idle {}
 
-/// Host lists that have run, given back (`crate::host::HostList::release`:
+/// Retired or unused host lists, given back (`crate::host::HostList::release`:
 /// closed, holding no allocator): the host side of a list a queue held, or
 /// of a part of a list cut at a wait, is taken from the title's list at its
 /// submission, and the title's list needs another. Each was made new and
@@ -461,10 +465,7 @@ fn fresh_list(compute: bool) -> Option<crate::host::HostList> {
     }
 }
 
-/// A closed host list on no allocator, for a title list whose host side a
-/// submission takes: the title's next call on its list is a reset, which
-/// opens it on the thread that records ([`reset`]). Of the type asked for
-/// (`compute`, as the one it replaces); one that has run, or a new one.
+/// Closed, on no allocator. Only a reset or a repeated submission needs one.
 fn spare_list(compute: bool) -> Option<crate::host::HostList> {
     idle_list(compute)
         .or_else(|| crate::host::host().and_then(|h| h.new_closed_list_for(compute).ok()))
@@ -502,11 +503,20 @@ struct HostLease {
     host: Option<crate::host::HostList>,
     sent: std::sync::atomic::AtomicBool,
     ran: std::sync::atomic::AtomicBool,
+    // Only set on a closed repeat placeholder or a settled back being
+    // retired. Neither can ever be opened again through this lease.
+    reclaimable: std::sync::atomic::AtomicBool,
 }
 
 impl HostLease {
     fn new(host: crate::host::HostList) -> Arc<Self> {
-        Arc::new(Self { host: Some(host), sent: false.into(), ran: false.into() })
+        Arc::new(Self { host: Some(host), sent: false.into(), ran: false.into(), reclaimable: false.into() })
+    }
+
+    fn repeat(compute: bool) -> Option<Arc<Self>> {
+        let lease = Self::new(spare_list(compute)?);
+        lease.reclaimable.store(true, std::sync::atomic::Ordering::Relaxed);
+        Some(lease)
     }
 }
 
@@ -564,7 +574,7 @@ impl Drop for HostLease {
         let ran = *self.ran.get_mut();
         let sent = *self.sent.get_mut();
         debug_assert!(ran || !sent, "submitted host dropped before recycle");
-        if !ran {
+        if !ran && (sent || !*self.reclaimable.get_mut()) {
             return;
         }
         let Some(host) = self.host.take() else { return };
@@ -576,6 +586,7 @@ impl Drop for HostLease {
         // As the title's reset does: what the list kept for its commands
         // goes; and its allocators' leases.
         host.release();
+        debug_assert!(host.released());
         let bytes = host.scratch_kept();
         let pool = usize::from(host.compute);
         let indirect = host.indirect_bytes();
@@ -797,8 +808,8 @@ pub(crate) fn cut_list(this: This) -> bool {
 pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 
 /// Takes the host sides of the submitted `lists`, part by part ([`cut`]),
-/// and leaves each list a closed host list for its next reset, as
-/// [`detach`] does. What comes back is in the order the queue runs it: a
+/// leaving each list hostless until reset or repeat, as [`detach`] does.
+/// What comes back is in the order the queue runs it: a
 /// new entry starts at every part that has waits; host lists without
 /// waits join the entry before them. The list's upload memory and draw
 /// state (its dynamic descriptor slots) go with its last part, which runs
@@ -875,10 +886,9 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 }
 
 impl Recorded {
-    fn take_hosts(&mut self, fresh: Arc<HostLease>) -> Option<(Arc<HostLease>, Vec<Part>)> {
-        // A setup list may be resubmitted indefinitely without a reset. Leave
-        // its empty placeholder in place and send a fresh spare on repeats.
-        let host = if self.taken { fresh } else { self.host.replace(fresh)? };
+    fn take_hosts(&mut self, spare: impl FnOnce(bool) -> Option<Arc<HostLease>>) -> Option<(Arc<HostLease>, Vec<Part>)> {
+        // Only a resubmission needs a closed placeholder for setup syncs.
+        let host = if self.taken { spare(self.compute)? } else { self.host.take()? };
         self.taken = true;
         Some((host, std::mem::take(&mut self.earlier)))
     }
@@ -894,10 +904,8 @@ type TakenRecording = (Arc<HostLease>, Vec<Part>, Vec<ValueWait>, Vec<Vec<u8>>, 
 /// tables_done. A repeated submission takes the spare and repeats only syncs.
 fn take_recording(this: This) -> Option<TakenRecording> {
     let mut list = locked_recording(this);
-    let compute = list.host.as_ref()?.compute;
-    let fresh = HostLease::new(spare_list(compute)?);
     let again = list.taken;
-    let (host, earlier) = list.take_hosts(fresh)?;
+    let (host, earlier) = list.take_hosts(HostLease::repeat)?;
     let first = earlier.first().map_or(&host, |part| &part.host);
     if !again {
         list.worked = !first.untouched();
@@ -914,8 +922,7 @@ fn take_recording(this: This) -> Option<TakenRecording> {
 }
 
 /// Takes the host sides of submitted lists without waits for memory values
-/// (each once, however often the submission names it) and leaves each list
-/// a closed host list for its next reset ([`spare_list`]): what was taken,
+/// (each once, however often the submission names it): what was taken,
 /// and which of them run in what order. A list cut at its bottom-of-pipe
 /// writes ([`end_at_write`]) gives its parts in order, its upload memory and
 /// draw state going with the last.
@@ -1036,8 +1043,7 @@ enum Made {
     Title,
     /// A title's whose calls are written down ([`thin`]): no host list.
     Front,
-    /// Ours, that a written-down recording is made on ([`thin`]): a host
-    /// list closed, opened by the recording's first call (a reset).
+    /// A hostless shell. The translator acquires its host at RESET.
     Back,
 }
 
@@ -1048,6 +1054,7 @@ fn back_list_boxed(kind: u32) -> Box<List> {
 
 fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
     let mut recorded = Recorded {
+        compute: compute_for(kind),
         host: match made {
             Made::Title => crate::host::host().and_then(|h| match h.new_list_for(kind == 2) {
                 Ok(list) => Some(list),
@@ -1056,8 +1063,7 @@ fn boxed(kind: u32, pipeline: This, made: Made) -> Box<List> {
                     None
                 }
             }),
-            Made::Front => None,
-            Made::Back => spare_list(compute_for(kind)),
+            Made::Front | Made::Back => None,
         }
         .map(HostLease::new),
         ..Recorded::default()
@@ -1113,6 +1119,7 @@ extern "system" fn close(this: This) -> HRESULT {
         if let Some(host) = list.host.as_ref() {
             list.state.settle_before_close(host);
             host.close_title();
+            list.closed = true;
         }
     }
     S_OK
@@ -1134,6 +1141,10 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.uploads.clear();
         list.earlier.clear();
         list.gate.clear();
+        list.closed = false;
+        if list.host.is_none() {
+            list.host = spare_list(list.compute).map(HostLease::new);
+        }
         list.taken = false;
         list.worked = false;
         list.syncs = 0;
@@ -3578,11 +3589,38 @@ mod lease_tests {
     use std::sync::atomic::Ordering::Relaxed;
 
     pub(super) fn stub() -> Arc<HostLease> {
-        Arc::new(HostLease { host: None, sent: false.into(), ran: false.into() })
+        Arc::new(HostLease { host: None, sent: false.into(), ran: false.into(), reclaimable: false.into() })
     }
 
     fn detached(host: Arc<HostLease>) -> Detached {
         Detached { host, _uploads: Vec::new(), _state: None }
+    }
+
+    #[test]
+    fn a_sent_spare_waits_for_retirement_and_the_last_borrower() {
+        let lease = stub();
+        lease.reclaimable.store(true, Relaxed);
+        let flight = vec![detached(lease.clone())];
+        mark_sent(&flight, &[0]);
+        assert!(lease.sent.load(Relaxed) && !lease.ran.load(Relaxed));
+        recycle(flight, &[0]);
+        assert!(lease.ran.load(Relaxed));
+        assert_eq!(Arc::strong_count(&lease), 1);
+    }
+
+    #[test]
+    fn open_or_unsettled_backs_are_not_reclaimable() {
+        for (closed, owed) in [(false, 0), (true, 1)] {
+            let mut back = back_list_boxed(0);
+            let list = back.recorded.get_mut().unwrap();
+            let lease = stub();
+            list.host = Some(lease.clone());
+            list.closed = closed;
+            list.state.heap_pass_owed = owed;
+            release_back((&raw const *back).cast());
+            assert!(!lease.reclaimable.load(Relaxed));
+            back.recorded.get_mut().unwrap().state.heap_pass_owed = 0;
+        }
     }
 
     #[test]
@@ -3616,19 +3654,27 @@ mod lease_tests {
     }
 
     #[test]
-    fn a_flight_outlives_release_back_and_keeps_its_spare_untouched() {
+    fn first_detach_leaves_a_shell_and_only_repeats_request_spares() {
         let mut back = boxed(0, std::ptr::null(), Made::Front);
         let list = back.recorded.get_mut().unwrap();
         list.host = Some(stub());
+        list.compute = true;
+        let (host, _) = list.take_hosts(|_| panic!("eager spare")).unwrap();
+        assert!(list.taken && list.host.is_none());
+        assert!(list.take_hosts(|_| None).is_none());
         let spare = stub();
-        let (host, _) = list.take_hosts(spare.clone()).unwrap();
+        let (repeat, _) = list.take_hosts(|compute| {
+            assert!(compute);
+            Some(spare.clone())
+        }).unwrap();
+        assert!(Arc::ptr_eq(&repeat, &spare));
         let weak = Arc::downgrade(&host);
         let flight = vec![detached(host)];
         mark_sent(&flight, &[0]);
         release_back((&raw const *back).cast());
         assert_eq!(weak.strong_count(), 1);
         let list = back.recorded.get_mut().unwrap();
-        assert!(list.taken && Arc::ptr_eq(list.host.as_ref().unwrap(), &spare));
+        assert!(list.taken && list.host.is_none());
         assert_eq!(Arc::strong_count(&spare), 2);
         recycle(flight, &[0]);
         assert!(weak.upgrade().is_none());
@@ -3649,7 +3695,7 @@ mod lease_tests {
         std::thread::scope(|scope| {
             scope.spawn(move || {
                 // Use the same swap as detach, without allocating a D3D12 spare.
-                let (host, earlier) = locked_recording(addr as This).take_hosts(stub()).unwrap();
+                let (host, earlier) = locked_recording(addr as This).take_hosts(|_| unreachable!()).unwrap();
                 let mut flight: Vec<_> = earlier.into_iter().map(|p| detached(p.host)).collect();
                 flight.push(detached(host));
                 mark_sent(&flight, &[0, 1]);
