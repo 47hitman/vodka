@@ -344,12 +344,30 @@ pub(crate) fn mark_sent(lists: &[Detached], order: &[usize]) {
     }
 }
 
-/// A host list that has run and waits to be used again, and the bytes of
-/// upload memory it keeps.
-struct Idle(crate::host::HostList, u64);
+/// A released list, retained upload bytes and oversized indirect bytes.
+struct Idle(crate::host::HostList, u64, u64);
 
-// SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
-// nobody until it is taken out again.
+const INDIRECT_HOT_MIN: u64 = 64 << 10;
+static IDLE_INDIRECT_BYTES: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn idle_indirect_cap() -> u64 {
+    static MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    MB.get_or_init(|| std::env::var("LARP_IDLE_INDIRECT_CAP_MB").ok()?.trim().parse().ok())
+        .unwrap_or_else(|| if crate::cardmem::tight_budget() { 16 } else { 32 })
+        .saturating_mul(1 << 20)
+}
+
+fn over_indirect_cap(retained: u64, bytes: u64, cap: u64) -> bool {
+    bytes > INDIRECT_HOT_MIN && cap != 0 && retained.saturating_add(bytes) > cap
+}
+
+pub(crate) fn idle_indirect_bytes() -> [u64; 2] {
+    IDLE_INDIRECT_BYTES.each_ref().map(|v| v.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+// SAFETY: all native closes have joined and nobody touches an idle
+// list until exclusive ownership is transferred back out of the pool.
 unsafe impl Send for Idle {}
 
 /// Host lists that have run, given back (`crate::host::HostList::release`:
@@ -362,8 +380,19 @@ unsafe impl Send for Idle {}
 /// graphics kernel's time to free them). Kept by type, graphics then
 /// compute (`HostList::compute`): a list is only ever given to a title list
 /// of its own type, which is its queue's.
-static IDLE: std::sync::Mutex<([Vec<Idle>; 2], u64)> =
-    std::sync::Mutex::new(([Vec::new(), Vec::new()], 0));
+struct IdlePool {
+    lists: [Vec<Idle>; 2],
+    scratch: u64,
+    indirect: [u64; 2],
+}
+
+impl IdlePool {
+    const fn new() -> Self {
+        Self { lists: [Vec::new(), Vec::new()], scratch: 0, indirect: [0; 2] }
+    }
+}
+
+static IDLE: std::sync::Mutex<IdlePool> = std::sync::Mutex::new(IdlePool::new());
 // Skip releasing a list for the pool when its list count is already full.
 // Insertion still checks both limits with IDLE locked.
 static IDLE_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -400,11 +429,16 @@ fn spare_state() -> crate::draw::State {
 /// type asked for (`compute`, as `HostList::compute`) is kept.
 fn idle_list(compute: bool) -> Option<crate::host::HostList> {
     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-    let Idle(list, bytes) = idle.0[usize::from(compute)].pop()?;
-    if idle.0[0].len() + idle.0[1].len() == IDLE_MOST.0 - 1 {
+    let pool = usize::from(compute);
+    let Idle(list, bytes, excess) = idle.lists[pool].pop()?;
+    if excess != 0 {
+        idle.indirect[pool] -= excess;
+        IDLE_INDIRECT_BYTES[pool].store(idle.indirect[pool], std::sync::atomic::Ordering::Relaxed);
+    }
+    if idle.lists[0].len() + idle.lists[1].len() == IDLE_MOST.0 - 1 {
         IDLE_FULL.store(false, std::sync::atomic::Ordering::Release);
     }
-    idle.1 -= bytes;
+    idle.scratch -= bytes;
     Some(list)
 }
 
@@ -484,6 +518,47 @@ impl std::ops::Deref for HostLease {
     }
 }
 
+fn idle_for_return(
+    idle: &std::sync::Mutex<IdlePool>,
+    pool: usize,
+    bytes: u64,
+    cap: u64,
+    shed: impl FnOnce(),
+) -> (std::sync::MutexGuard<'_, IdlePool>, u64) {
+    let excess = if bytes > INDIRECT_HOT_MIN { bytes } else { 0 };
+    if !over_indirect_cap(IDLE_INDIRECT_BYTES[pool].load(std::sync::atomic::Ordering::Relaxed), excess, cap) {
+        let guard = idle.lock().unwrap_or_else(|e| e.into_inner());
+        // Another returning list may have consumed the last headroom.
+        if !over_indirect_cap(guard.indirect[pool], excess, cap) {
+            return (guard, excess);
+        }
+    }
+    // Neither the list lock nor COM destruction runs under IDLE.
+    shed();
+    (idle.lock().unwrap_or_else(|e| e.into_inner()), 0)
+}
+
+#[test]
+fn idle_list_sheds_oversized_indirect_off_lock_and_retains_64kib_hot() {
+    struct Probe<'a>(&'a std::sync::Mutex<IdlePool>);
+    impl Drop for Probe<'_> {
+        fn drop(&mut self) { assert!(self.0.try_lock().is_ok()); }
+    }
+    let pool = std::sync::Mutex::new(IdlePool::new());
+    let cap = 16 << 20;
+    pool.lock().unwrap().indirect[0] = cap;
+    let (guard, excess) = idle_for_return(&pool, 0, 4 << 20, cap, || drop(Probe(&pool)));
+    assert_eq!(excess, 0);
+    drop(guard);
+    for (queue, bytes, limit, expected) in [(0, 65536, cap, 0), (1, cap, cap, cap), (0, cap, 0, cap)] {
+        let (mut guard, excess) = idle_for_return(&pool, queue, bytes, limit, || panic!("unexpected release"));
+        assert_eq!(excess, expected);
+        guard.indirect[queue] += excess;
+        guard.indirect[queue] -= excess;
+        assert_eq!(guard.indirect, [cap, 0]);
+    }
+}
+
 impl Drop for HostLease {
     fn drop(&mut self) {
         let ran = *self.ran.get_mut();
@@ -503,11 +578,22 @@ impl Drop for HostLease {
         host.release();
         let bytes = host.scratch_kept();
         let pool = usize::from(host.compute);
-        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        let kept = idle.0[0].len() + idle.0[1].len();
-        if kept < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0[pool].push(Idle(host, bytes));
-            idle.1 += bytes;
+        let indirect = host.indirect_bytes();
+        let cap = if indirect > INDIRECT_HOT_MIN { idle_indirect_cap() } else { 0 };
+        let (mut idle, excess) = idle_for_return(&IDLE, pool, indirect, cap, || {
+            if let Some((buffer, freed)) = host.take_oversized_indirect(INDIRECT_HOT_MIN) {
+                drop(buffer);
+                crate::host::bind_trimmed(freed);
+            }
+        });
+        let kept = idle.lists[0].len() + idle.lists[1].len();
+        if kept < IDLE_MOST.0 && idle.scratch + bytes <= IDLE_MOST.1 {
+            idle.lists[pool].push(Idle(host, bytes, excess));
+            if excess != 0 {
+                idle.indirect[pool] += excess;
+                IDLE_INDIRECT_BYTES[pool].store(idle.indirect[pool], std::sync::atomic::Ordering::Relaxed);
+            }
+            idle.scratch += bytes;
             if kept + 1 == IDLE_MOST.0 {
                 IDLE_FULL.store(true, std::sync::atomic::Ordering::Release);
             }

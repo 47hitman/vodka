@@ -255,16 +255,18 @@ impl Front {
         self.closed = false;
         self.submitted = false;
         self.retain(pipeline);
-        self.put(RESET, &[pipeline as u64]);
+        self.put([RESET, pipeline as u64]);
     }
 
     #[inline]
-    fn put(&mut self, op: u64, args: &[u64]) {
+    fn put<const N: usize>(&mut self, mut command: [u64; N]) {
+        const { assert!(N > 0) }
         if self.closed || self.recording.is_none() {
             return;
         }
-        self.words.push(op | (args.len() as u64) << 16);
-        self.words.extend_from_slice(args);
+        // Include the header in the same append. Only the following words count as arguments.
+        command[0] |= (N as u64 - 1) << 16;
+        self.words.extend_from_slice(&command);
         if self.words.len() >= chunk() {
             self.hand_over();
         }
@@ -351,7 +353,7 @@ impl Front {
         if self.closed {
             return;
         }
-        self.put(CLOSE, &[]);
+        self.put([CLOSE]);
         self.closed = true;
         self.hand_over();
     }
@@ -1818,6 +1820,34 @@ fn promote_pending(
     if pending.len() > 1 && (by_size || pending.iter().any(|r| r.kind != 0)) {
         pending.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
     }
+    if pending.len() >= 16 {
+        // Pending holds the pointers live. Rank duplicates by their first slot.
+        let mut ranks = crate::host::FastMap::default();
+        ranks.reserve(pending.len());
+        for (rank, rec) in pending.iter().enumerate() {
+            ranks.entry(Arc::as_ptr(rec) as usize).or_insert(rank);
+        }
+        let mut slots = vec![None; pending.len()];
+        let mut ready = held(queue);
+        for _ in 0..ready.queue.len() {
+            let rec = ready.queue.pop_front().unwrap();
+            if let Some(&rank) = ranks.get(&(Arc::as_ptr(&rec) as usize))
+                && !rec.done() && slots[rank].is_none()
+            {
+                slots[rank] = Some(rec);
+            } else {
+                ready.queue.push_back(rec);
+            }
+        }
+        let mut ordered = slots.iter_mut().filter_map(Option::take);
+        let first = ordered.next();
+        let mut remaining = 0;
+        for rec in ordered.rev() {
+            ready.queue.push_front(rec);
+            remaining += 1;
+        }
+        return (first, remaining.min(ready.idle));
+    }
     let mut promoted = smallvec::SmallVec::<[Arc<Recording>; 8]>::new();
     let mut ready = held(queue);
     if ready.queue.is_empty() {
@@ -2201,7 +2231,7 @@ macro_rules! plain {
         $(extern "system" fn $name(this: This $(, $a: $t)*) {
             let f = front(this);
             $(Word::retain($a, f);)*
-            f.put(Plain::$op as u64, &[$(Word::word($a)),*]);
+            f.put([Plain::$op as u64, $(Word::word($a)),*]);
         })*
         /// Whether `op` was one of them; made on `list`.
         #[inline]
@@ -2376,7 +2406,7 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
         #[cfg(test)]
         _lifetime: None,
     });
-    f.put(UPLOAD, &[Box::into_raw(upload) as u64]);
+    f.put([UPLOAD, Box::into_raw(upload) as u64]);
     place
 }
 
@@ -2431,7 +2461,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         })
     };
     if !carried {
-        front(this).put(BARRIER_GROUPS, &[u64::from(count), 0]);
+        front(this).put([BARRIER_GROUPS, u64::from(count), 0]);
         return;
     }
     // SAFETY: as above.
@@ -2507,10 +2537,12 @@ extern "system" fn graphics_constants(this: This, slot: u32, count: u32, values:
 /// (`crate::tablefill::noted`, taken now: it is this thread's).
 fn bind_table(this: This, compute: bool, slot: u32, handle: u64) {
     let noted = crate::tablefill::noted(handle);
-    front(this).put(
+    front(this).put([
         TABLE,
-        &[u64::from(compute) | u64::from(noted.is_some()) << 1 | u64::from(slot) << 32, handle, noted.unwrap_or(0)],
-    );
+        u64::from(compute) | u64::from(noted.is_some()) << 1 | u64::from(slot) << 32,
+        handle,
+        noted.unwrap_or(0),
+    ]);
 }
 extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
     bind_table(this, true, slot, handle);
@@ -2523,7 +2555,12 @@ extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
 /// engine's setter stored on this thread (`crate::rootsize`, taken now).
 fn root_view(this: This, compute: bool, uav: bool, slot: u32, address: u64) {
     let size = state::root_size(compute, uav, slot, address);
-    front(this).put(ROOT_VIEW, &[u64::from(compute) | u64::from(slot) << 32, address, size]);
+    front(this).put([
+        ROOT_VIEW,
+        u64::from(compute) | u64::from(slot) << 32,
+        address,
+        size,
+    ]);
 }
 extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
     root_view(this, true, false, slot, address);
@@ -3398,6 +3435,66 @@ mod scheduler_tests {
     }
 
     #[test]
+    fn burst_promotion_matches_scalar_order_and_wake_count() {
+        let mut seed = 17usize;
+        let mut random = || {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            seed >> 12
+        };
+        for n in [0, 1, 15, 16, 17, 64] {
+            for by_size in [false, true] {
+                for idle in 0..=6 {
+                    let jobs: Vec<_> = (0..70).map(|i| {
+                        let r = Arc::new(Recording::new(if i % 5 == 0 { 2 } else { 0 }));
+                        r.handed_words.store((random() % 5) as u64, Release);
+                        r.done.store(i % 7 == 0, Release);
+                        r
+                    }).collect();
+                    let mut pending: Vec<_> = (0..n).map(|_| jobs[random() % 60].clone()).collect();
+                    let mut expected = VecDeque::from(jobs[8..].to_vec());
+                    expected.rotate_left(random() % 60);
+                    let queue = Mutex::new(ReadyQueue { queue: expected.clone(), idle });
+                    let mut sorted = pending.clone();
+                    sorted.sort_by_cached_key(|r| std::cmp::Reverse(work_key(r, by_size)));
+                    let mut hits = VecDeque::new();
+                    for rec in sorted {
+                        if !rec.done() && let Some(i) = expected.iter().position(|r| Arc::ptr_eq(r, &rec)) {
+                            hits.push_back(expected.remove(i).unwrap());
+                        }
+                    }
+                    let (first, wake) = promote_pending(&mut pending, &queue, by_size);
+                    assert_eq!(first.as_ref().map(Arc::as_ptr), hits.pop_front().as_ref().map(Arc::as_ptr));
+                    assert_eq!(wake, idle.min(hits.len()));
+                    hits.append(&mut expected);
+                    assert!(held(&queue).queue.iter().map(Arc::as_ptr).eq(hits.iter().map(Arc::as_ptr)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn racing_promotions_and_worker_claim_each_entry_once() {
+        let jobs: Vec<_> = (0..64).map(|_| job(true)).collect();
+        let queue = Mutex::new(ReadyQueue { queue: jobs.clone().into(), idle: 1 });
+        let gate = std::sync::Barrier::new(3);
+        let mut claims = std::thread::scope(|scope| {
+            let submit = || {
+                let mut pending = jobs.clone();
+                gate.wait();
+                promote_pending(&mut pending, &queue, true).0.unwrap()
+            };
+            let a = scope.spawn(submit);
+            let b = scope.spawn(submit);
+            gate.wait();
+            let worker = held(&queue).queue.pop_front().unwrap();
+            vec![worker, a.join().unwrap(), b.join().unwrap()]
+        });
+        claims.extend(held(&queue).queue.drain(..));
+        assert_eq!(claims.len(), jobs.len());
+        assert!(jobs.iter().all(|r| claims.iter().filter(|c| Arc::ptr_eq(c, r)).count() == 1));
+    }
+
+    #[test]
     fn promotion_caps_wake_count_to_idle_workers_and_prefers_word_volume() {
         let [tiny_one_chunk, heavy_one_chunk, multi_chunk] = std::array::from_fn(|_| job(true));
         tiny_one_chunk.handed.store(1, Release);
@@ -3900,6 +3997,77 @@ mod chunk_tests {
     use super::*;
 
     #[test]
+    fn fixed_writer_matches_slice_encoding_for_mixed_commands() {
+        let mut front = Front::default();
+        front.put([CLOSE]);
+        assert!(front.words.is_empty());
+        front.begin(0, std::ptr::null());
+        front.words.shrink_to_fit();
+        let mut reference = vec![RESET | (1 << 16), 0];
+        let mut emit = |op: u64, args: &[u64]| {
+            reference.push(op | (args.len() as u64) << 16);
+            reference.extend_from_slice(args);
+        };
+        for i in 0..20 {
+            front.put([TABLE, i, u64::MAX, 0]);
+            emit(TABLE, &[i, u64::MAX, 0]);
+            front.put([ROOT_VIEW, i << 32, 0, i]);
+            emit(ROOT_VIEW, &[i << 32, 0, i]);
+            front.put([BARRIER_GROUPS, i, 0]);
+            emit(BARRIER_GROUPS, &[i, 0]);
+        }
+        front.put([CLOSE]);
+        emit(CLOSE, &[]);
+        assert_eq!(front.words, reference);
+        assert!(commands(&front.words).eq(commands(&reference)));
+    }
+
+    #[test]
+    fn fixed_commands_cross_the_chunk_boundary_as_a_unit() {
+        let mut list = super::upload_tests::closed_list();
+        let front = list.thin.get_mut().unwrap();
+        front.begin(0, std::ptr::null());
+        let recording = front.recording.clone().unwrap();
+        // Inspect the stream without scheduling a translator.
+        held(&recording.inner).scheduled = true;
+
+        let this: This = (&raw mut *list).cast_const().cast();
+        let mut expected = vec![RESET | (1 << 16), 0];
+        while expected.len() + 2 < chunk() {
+            topology(this, 4);
+            expected.extend([Plain::TOPOLOGY as u64 | (1 << 16), 4]);
+        }
+        assert_eq!(recording.handed.load(Acquire), 0);
+        draw_indexed(this, 12, 3, 5, -7, 9);
+        expected.extend([
+            Plain::DRAW_INDEXED as u64 | (5 << 16),
+            12,
+            3,
+            5,
+            (-7i32) as u64,
+            9,
+        ]);
+        assert_eq!(recording.handed.load(Acquire), 1);
+        graphics_view(this, 6, u64::MAX);
+        locked_front(this).close();
+        topology(this, 0);
+        assert!(locked_front(this).words.is_empty());
+
+        let inner = held(&recording.inner);
+        assert_eq!(inner.chunks.len(), 2);
+        assert_eq!(inner.chunks[0], expected);
+        let decoded: Vec<_> = commands(&inner.chunks[0]).collect();
+        assert_eq!(decoded[0], (RESET, &[0][..]));
+        assert_eq!(decoded.last(), Some(&(Plain::DRAW_INDEXED as u64, &[12, 3, 5, (-7i32) as u64, 9][..])));
+        assert!(decoded[1..decoded.len() - 1].iter().all(|&c| c == (Plain::TOPOLOGY as u64, &[4][..])));
+        assert_eq!(commands(&inner.chunks[1]).last(), Some((CLOSE, &[][..])));
+        assert_eq!(
+            inner.chunks[1],
+            [Plain::GRAPHICS_VIEW as u64 | (2 << 16), 6, u64::MAX, CLOSE]
+        );
+    }
+
+    #[test]
     fn appending_during_translation_preserves_order_and_word_addresses() {
         let mut inner = Inner::default();
         inner.chunks.push(vec![0]);
@@ -4067,13 +4235,13 @@ mod upload_tests {
                 size: 64,
                 _lifetime: Some(owners.clone()),
             });
-            front.put(UPLOAD, &[Box::into_raw(upload) as u64]);
+            front.put([UPLOAD, Box::into_raw(upload) as u64]);
         };
         let mut front = Front::default();
         front.begin(0, std::ptr::null());
         record(&mut front);
         // A payload can look like an upload header. Only visit command boundaries.
-        front.put(RESET, &[UPLOAD | (1 << 16), 0]);
+        front.put([RESET, UPLOAD | (1 << 16), 0]);
         record(&mut front);
         assert_eq!(Arc::strong_count(&owners), 3);
         front.begin(0, std::ptr::null());
