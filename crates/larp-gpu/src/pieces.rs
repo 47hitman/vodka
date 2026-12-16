@@ -284,9 +284,11 @@ struct State {
     /// A buffer object's piece.
     by_object: HashMap<usize, u64>,
     resting: VecDeque<(u64, Rest)>,
-    /// Copies waiting for the next submission, and their bytes.
+    /// Only queued bytes leave with the copies. Other producers can still
+    /// be preparing uploads outside the lock during submission (#3009).
     copies: Vec<crate::host::CopyUp>,
-    bytes: u64,
+    preparing: u64,
+    queued: u64,
     upload: Option<Upload>,
     next_id: u64,
     large_made: u64,
@@ -297,7 +299,7 @@ struct State {
 unsafe impl Send for State {}
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
-/// Signalled when a submission took what waited.
+/// Signalled when a submission or cancellation made room.
 static DRAINED: Condvar = Condvar::new();
 
 fn state() -> std::sync::MutexGuard<'static, Option<State>> {
@@ -769,12 +771,11 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     if len == 0 {
         return;
     }
-    wait_for_room(len as u64);
+    let mut reservation = wait_for_room(len as u64);
     let upload = upload(len as u64);
     let Some((buffer, offset, data)) = upload else {
         add(NO_UPLOAD, 1);
         said_once(&SAID_UPLOAD, "pieces: no upload memory; a piece's bytes did not go up (said once; counted)");
-        release_room(len as u64);
         return;
     };
     // SAFETY: the upload memory cut for these `len` bytes.
@@ -786,7 +787,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     let s = g.get_or_insert_with(State::default);
     let Some(to) = s.pieces.get(&address).filter(|p| p.id == id).and_then(|p| Some((s.buffers.get(&p.slot)?.resource.clone(), p.offset)))
     else {
-        s.bytes = s.bytes.saturating_sub(len as u64);
+        drop(g); // The reservation cancels after releasing STATE.
         return;
     };
     let (to, offset_in) = to;
@@ -798,15 +799,68 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         at: offset_in + at,
         len: len as u64,
     });
+    reservation.commit(s);
 }
 
-/// Waits, if upload bytes over the bound wait for a submission, until one
-/// took them (at most a second, counted); then counts `len` with them.
-fn wait_for_room(len: u64) {
-    let mut g = state();
-    let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.bytes > 0 && s.bytes + len > MOST);
+impl State {
+    fn outstanding(&self) -> u64 {
+        self.preparing.saturating_add(self.queued)
+    }
+
+    fn busy(&self, len: u64) -> bool {
+        let pending = self.outstanding();
+        pending != 0 && pending.saturating_add(len) > MOST
+    }
+
+    fn drain_uploads(&mut self) -> (Vec<crate::host::CopyUp>, u64) {
+        (std::mem::take(&mut self.copies), std::mem::take(&mut self.queued))
+    }
+}
+
+/// Declared before the final state lock in go_up, so cancellation on
+/// failure or unwind can reacquire that lock safely.
+struct PreparingGuard<'a> {
+    state: &'a Mutex<Option<State>>,
+    drained: &'a Condvar,
+    len: u64,
+}
+
+impl PreparingGuard<'_> {
+    fn commit(&mut self, s: &mut State) {
+        s.preparing -= self.len;
+        s.queued += self.len;
+        self.len = 0;
+    }
+}
+
+impl Drop for PreparingGuard<'_> {
+    fn drop(&mut self) {
+        if self.len == 0 {
+            return;
+        }
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(s) = g.as_mut() {
+            s.preparing -= self.len;
+        }
+        drop(g);
+        self.drained.notify_all();
+    }
+}
+
+fn wait_for_room(len: u64) -> PreparingGuard<'static> {
+    reserve(&STATE, &DRAINED, len, || add(WAITS, 1))
+}
+
+fn reserve<'a>(
+    state: &'a Mutex<Option<State>>,
+    drained: &'a Condvar,
+    len: u64,
+    on_wait: impl FnOnce(),
+) -> PreparingGuard<'a> {
+    let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+    let busy = |g: &Option<State>| g.as_ref().is_some_and(|s| s.busy(len));
     if busy(&g) {
-        add(WAITS, 1);
+        on_wait();
         let until = std::time::Instant::now() + std::time::Duration::from_secs(1);
         while busy(&g) {
             let left = until.saturating_duration_since(std::time::Instant::now());
@@ -814,16 +868,11 @@ fn wait_for_room(len: u64) {
                 add(WAIT_TIMEOUTS, 1);
                 break;
             }
-            g = DRAINED.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
+            g = drained.wait_timeout(g, left).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
-    g.get_or_insert_with(State::default).bytes += len;
-}
-
-fn release_room(len: u64) {
-    if let Some(s) = state().as_mut() {
-        s.bytes = s.bytes.saturating_sub(len);
-    }
+    g.get_or_insert_with(State::default).preparing += len;
+    PreparingGuard { state, drained, len }
 }
 
 /// The copies waiting for the submission about to start (`Host::pieces_send`,
@@ -832,14 +881,97 @@ pub(crate) fn take() -> Vec<crate::host::CopyUp> {
     let mut g = state();
     let Some(s) = g.as_mut() else { return Vec::new() };
     s.settle();
-    let copies = std::mem::take(&mut s.copies);
-    let had = s.bytes;
-    s.bytes = 0;
+    let (copies, drained) = s.drain_uploads();
     drop(g);
-    if had != 0 {
+    if drained != 0 {
         DRAINED.notify_all();
     }
     copies
+}
+
+#[cfg(test)]
+mod upload_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn submission_only_releases_queued_bytes_while_producer_prepares() {
+        let state = Mutex::new(None);
+        let drained = Condvar::new();
+        let slow = reserve(&state, &drained, 192 << 20, || unreachable!());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut fast = reserve(&state, &drained, 64 << 20, || unreachable!());
+                let mut g = state.lock().unwrap();
+                let s = g.as_mut().unwrap();
+                fast.commit(s);
+                assert_eq!(s.outstanding(), MOST);
+                assert!(s.busy(1));
+                assert_eq!(s.drain_uploads().1, 64 << 20);
+                assert_eq!(s.drain_uploads().1, 0);
+                assert_eq!(s.outstanding(), 192 << 20);
+                assert!(!s.busy(64 << 20));
+                assert!(s.busy((64 << 20) + 1));
+                assert!(s.busy(u64::MAX));
+            });
+        });
+        drop(slow);
+        assert_eq!(state.lock().unwrap().as_ref().unwrap().outstanding(), 0);
+    }
+
+    #[test]
+    fn cancellation_wakes_blocked_producer_on_oom_stale_piece_and_unwind() {
+        for reason in ["oom", "stale", "panic"] {
+            let state = Mutex::new(None);
+            let drained = Condvar::new();
+            let (waiting, ready) = mpsc::channel();
+            let (done, woke) = mpsc::channel();
+            std::thread::scope(|scope| {
+                let guard = reserve(&state, &drained, MOST, || unreachable!());
+                scope.spawn(|| {
+                    let _next = reserve(&state, &drained, 1, || waiting.send(()).unwrap());
+                    done.send(()).unwrap();
+                });
+                ready.recv_timeout(Duration::from_secs(2)).unwrap();
+                let result = std::panic::catch_unwind(move || {
+                    let _guard = guard;
+                    if reason == "oom" {
+                        return;
+                    }
+                    let g = _guard.state.lock().unwrap();
+                    assert!(g.as_ref().unwrap().pieces.get(&42).is_none());
+                    if reason == "panic" {
+                        panic!("cancel during preparation");
+                    }
+                    drop(g);
+                });
+                assert_eq!(result.is_err(), reason == "panic");
+                woke.recv_timeout(Duration::from_millis(750)).unwrap();
+            });
+            let g = state.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(g.as_ref().unwrap().outstanding(), 0);
+        }
+    }
+
+    #[test]
+    fn lone_oversize_and_soft_timeout_keep_later_batch_charged() {
+        let state = Mutex::new(None);
+        let drained = Condvar::new();
+        let slow = reserve(&state, &drained, MOST + 1, || unreachable!());
+        assert_eq!(state.lock().unwrap().as_mut().unwrap().drain_uploads().1, 0);
+        let start = Instant::now();
+        let mut later = reserve(&state, &drained, 1, || {});
+        assert!(start.elapsed() >= Duration::from_secs(1));
+        later.commit(state.lock().unwrap().as_mut().unwrap());
+        drop(slow);
+        let mut g = state.lock().unwrap();
+        let s = g.as_mut().unwrap();
+        assert_eq!(s.outstanding(), 1);
+        assert!(s.busy(MOST));
+        assert_eq!(s.drain_uploads().1, 1);
+        assert_eq!(s.outstanding(), 0);
+    }
 }
 
 /// The title finished writing a vertex copy whose vertex buffer uses `len`
@@ -1358,7 +1490,7 @@ pub(crate) fn report(frames: f64) {
             s.buffers.values().filter(|b| b.free.is_some()).count(),
             s.buffers.values().filter(|b| b.free.is_none()).count(),
             s.resting.len(),
-            s.bytes,
+            s.outstanding(),
         )
     });
     tracing::debug!(
