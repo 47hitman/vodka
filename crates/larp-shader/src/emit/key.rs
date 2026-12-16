@@ -75,6 +75,9 @@ pub fn set_translator_facts(facts: TranslatorFacts) {
     *FACTS.write().unwrap() = facts;
     settings_changed();
 }
+pub(super) fn translator_facts() -> TranslatorFacts {
+    *FACTS.read().unwrap()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EffectiveSettings {

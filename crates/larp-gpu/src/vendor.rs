@@ -76,14 +76,29 @@ pub(crate) struct TranslatorPolicy {
 }
 
 impl TranslatorPolicy {
-    fn resolve(wine: bool, read: impl Fn(&str) -> Result<String, VarError>) -> Self {
+    fn resolve(
+        wine: bool,
+        native_amd: bool,
+        family: GpuFamily,
+        read: impl Fn(&str) -> Result<String, VarError>,
+    ) -> Self {
         let enabled = |name| read(name).is_ok_and(|v| v.trim() == "1");
         Self {
             wine,
-            join_edges: enabled("LARP_JOIN_EDGES"),
+            // VGLALALA, vodka-rdna #164. Keep Wine on the original CFG.
+            join_edges: match read("LARP_JOIN_EDGES").as_deref().map(str::trim) {
+                Ok("1") => true,
+                Ok("0") => false,
+                _ => native_amd,
+            },
             loop_exit: enabled("LARP_LOOP_EXIT"),
             uniform_first_lane: enabled("LARP_UNIFORM_FIRST_LANE"),
-            kill_exclusions: &[],
+            // #1928 and VGLALALA's vodka-rdna #87: native glass only.
+            kill_exclusions: if native_amd && family != GpuFamily::Rdna2 {
+                &[0xc5d4_ff74_b695_d1f2]
+            } else {
+                &[]
+            },
             promoted_cbv_shift: read("LARP_PROMOTED_CBV_SHIFT")
                 .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")),
         }
@@ -197,7 +212,7 @@ impl HostPolicy {
         };
         let setting = |key: &str| read(key).ok();
         Self {
-            translator: TranslatorPolicy::resolve(wine, &read),
+            translator: TranslatorPolicy::resolve(wine, amd && !wine, family, &read),
             translation_supported: match vendor {
                 Vendor::Nvidia => name.split_ascii_whitespace().any(|s| s.eq_ignore_ascii_case("RTX")),
                 Vendor::Amd => matches!(family, GpuFamily::Rdna2 | GpuFamily::Rdna3 | GpuFamily::Rdna4),
@@ -797,14 +812,14 @@ mod tests {
     }
 
     #[test]
-    fn translator_switches_are_dormant_and_strict() {
+    fn translator_switches_are_strict() {
         for value in ["0", " Off ", "false", "NO", "", "bad"] {
-            let facts = TranslatorPolicy::resolve(true, |_| Ok(value.into()));
+            let facts = TranslatorPolicy::resolve(true, false, GpuFamily::Other, |_| Ok(value.into()));
             assert!(!facts.join_edges && !facts.loop_exit && !facts.uniform_first_lane);
             assert!(!facts.promoted_cbv_shift && facts.kill_exclusions.is_empty() && facts.wine);
         }
         for value in ["1", " On ", "true", "YES"] {
-            let facts = TranslatorPolicy::resolve(false, |_| Ok(value.into()));
+            let facts = TranslatorPolicy::resolve(false, false, GpuFamily::Other, |_| Ok(value.into()));
             assert!(facts.promoted_cbv_shift);
             assert_eq!(facts.join_edges, value == "1");
         }
@@ -814,6 +829,19 @@ mod tests {
             emit::key::PROFILES
         );
         assert!(TranslationProfile::parse("unknown").is_none());
+    }
+
+    #[test]
+    fn join_edges_overrides_do_not_enable_loop_experiments() {
+        for (vendor, wine) in [(Vendor::Amd, false), (Vendor::Amd, true), (Vendor::Nvidia, false)] {
+            for setting in [" 0 ", "1", "bad"] {
+                let facts = HostPolicy::detect(vendor, 0x744c, "", wine, || None, |name| {
+                    if name == "LARP_JOIN_EDGES" { Ok(setting.into()) } else { Err(VarError::NotPresent) }
+                }).translator;
+                assert_eq!(facts.join_edges, setting == "1" || (setting == "bad" && vendor == Vendor::Amd && !wine));
+                assert!(!facts.loop_exit && !facts.uniform_first_lane);
+            }
+        }
     }
 
     #[test]
@@ -831,6 +859,16 @@ mod tests {
             assert_ne!(simulated, early);
             assert_eq!((simulated.view_heap, simulated.view_title), (999_999, 606_782));
             assert_eq!(simulated.facts.wine, fixture.wine);
+            use TranslationProfile::*;
+            assert_eq!(simulated.facts.join_edges, matches!(profile, Amd | AmdRdna2 | AmdRdna4));
+            assert!(!simulated.facts.loop_exit && !simulated.facts.uniform_first_lane);
+            let excluded: &[u64] = if matches!(profile, Amd | AmdRdna4) { &[0xc5d4_ff74_b695_d1f2] } else { &[] };
+            assert_eq!(simulated.facts.kill_exclusions, excluded);
+            assert_eq!(simulated.kills.as_deref(), match profile {
+                Amd | AmdRdna4 => Some("all-but:c5d4ff74b695d1f2"),
+                AmdWine => Some("all"),
+                Nvidia | AmdRdna2 => None,
+            });
             assert_eq!(simulated.max_wave, fixture.max_wave);
             assert_eq!(simulated.rdna2, profile == TranslationProfile::AmdRdna2);
             assert_eq!(simulated.rx9000, profile == TranslationProfile::AmdRdna4);

@@ -1526,6 +1526,9 @@ impl Shader {
 
         // dxil-spirv's structurizer (vkd3d-proton v3.1-83 and later) takes
         // the module as the lowering made it, once every loop has one latch.
+        if super::translator_facts().join_edges {
+            self.m.skip_empty_edges();
+        }
         self.m.single_latches();
         self.m.shape_loops();
         let bitcode = self.m.write();
