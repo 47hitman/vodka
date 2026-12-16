@@ -16860,6 +16860,11 @@ impl Meter {
         let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames;
         let picked_ms =
             crate::draw::HEAP_BUFFER_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
+        let picked_owed = crate::draw::HEAP_PASS_OWED.swap(0, Ordering::Relaxed) as f64 / frames;
+        let picked_settle_waits =
+            crate::draw::HEAP_PASS_SETTLE_WAITS.swap(0, Ordering::Relaxed) as f64 / frames;
+        let picked_settle_ms =
+            crate::draw::HEAP_PASS_SETTLE_MICROS.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames;
         let [picked_views, picked_copies] =
             [0, 1].map(|i| crate::draw::HEAP_PASS_VIEWS[i].swap(0, Ordering::Relaxed) as f64 / frames);
         // Copies between depth textures and their colour twins, each way.
@@ -16958,9 +16963,11 @@ impl Meter {
                 );
             }
             tracing::debug!(
-                "heap buffer views picked by index per frame: {picked:.1} passes, {picked_ms:.1} ms, {picked_views:.0} \
-                 buffer views looked at, {picked_copies:.0} host copies refreshed; texture slots written so far: {placed} \
-                 placed, {objects} of objects; buffer views left null as the host would refuse them, so far: {refused}",
+                "heap buffer views picked by index per frame: {picked:.1} passes, {picked_ms:.1} ms \
+                 (owed {picked_owed:.1}, settle_waits {picked_settle_waits:.1}, settle_ms {picked_settle_ms:.2}), \
+                 {picked_views:.0} buffer views looked at, {picked_copies:.0} host copies refreshed; texture slots \
+                 written so far: {placed} placed, {objects} of objects; buffer views left null as the host would \
+                 refuse them, so far: {refused}",
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 objects = crate::descriptor::host::OBJECT_TEXTURE_SLOTS.load(Ordering::Relaxed),
                 refused = crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed),

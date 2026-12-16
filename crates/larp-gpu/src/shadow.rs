@@ -2183,6 +2183,47 @@ unsafe impl Send for Shadow {}
 // SAFETY: as above.
 unsafe impl Sync for Shadow {}
 
+#[cfg(test)]
+#[test]
+#[ignore = "requires D3D12 host lists and buffers"]
+fn hold_plain_then_note_equals_owned_use() {
+    use crate::askwhy::{Ask, Who};
+    let object = crate::bufobj::Object::new(0x10000, 65536, 0, 0, crate::bufobj::Heap::Coherent, false, false);
+    crate::bufobj::lock_opened(&object);
+    let copies = [
+        Shadow::uploaded_copy(object.clone()).unwrap(),
+        Shadow::fed_copy(0x20000, 65536).unwrap(),
+        Shadow::owned_copy(0x30000, 65536, false).unwrap(),
+    ];
+    for shadow in copies.map(Arc::new) {
+        let old = host().unwrap().new_list().unwrap();
+        let batch = host().unwrap().new_list().unwrap();
+        let address = shadow.start + 16;
+        for first in [true, false] {
+            let ask = Ask::sized(Who::HeapViews, 64);
+            assert_eq!(shadow.owned_use(&old, address, 64, ask), first);
+            let before = Arc::strong_count(&shadow);
+            batch.defer_refresh_batch(|holds| holds.hold_plain(&shadow));
+            shadow.note_owned_use(&batch, address, 64, ask);
+            assert_eq!(Arc::strong_count(&shadow), before + usize::from(first));
+            assert!(!batch.hold_copy(&shadow));
+            assert!(!old.hold_copy(&shadow));
+            #[cfg(feature = "diagnostics")]
+            {
+                assert!(old.holds_copy(&shadow) && batch.holds_copy(&shadow));
+                assert_eq!(old.noted_open_use(&object), batch.noted_open_use(&object));
+            }
+        }
+        assert_eq!(old.note_open_use(&object), !shadow.has_uploaded());
+        assert_eq!(batch.note_open_use(&object), !shadow.has_uploaded());
+        for list in [&old, &batch] {
+            list.close();
+            list.release();
+        }
+    }
+    crate::bufobj::lock_closing(&object);
+}
+
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
@@ -2316,8 +2357,14 @@ impl Shadow {
     /// an open lock is asked here, or follows an ask in the same list made
     /// while that lock was open (`crate::bufobj::opened`).
     pub(crate) fn owned_use(self: &Arc<Self>, list: &HostList, address: u64, asked: u64, ask: crate::askwhy::Ask) -> bool {
-        let len = asked.min(self.start + self.len - address);
         let first = list.hold_copy(self);
+        self.note_owned_use(list, address, asked, ask);
+        first
+    }
+
+    /// The list already holds this copy. Record reads outside its deferred lock.
+    pub(crate) fn note_owned_use(&self, list: &HostList, address: u64, asked: u64, ask: crate::askwhy::Ask) {
+        let len = asked.min(self.start + self.len - address);
         // A buffer object's copy: its truth is title memory, which is not
         // the GPU's. A list that uses it while a write lock on it is open is
         // noted (the open-lock count), and the first use of each list said
@@ -2329,7 +2376,7 @@ impl Shadow {
             }
             #[cfg(not(feature = "diagnostics"))]
             let _ = (address, len, asked, ask);
-            return first;
+            return;
         }
         // The fed heap: its truth is title memory, not the GPU's. With the
         // feed's check the list notes the read, for its submission.
@@ -2338,13 +2385,12 @@ impl Shadow {
             if crate::heapfeed::check_on() {
                 list.fed_read(address, len, ask);
             }
-            return first;
+            return;
         }
         #[cfg(feature = "diagnostics")]
         crate::regions::kept(address as usize, len as usize);
         #[cfg(not(feature = "diagnostics"))]
         let _ = (address, len);
-        first
     }
 
     /// Brings exactly `len` bytes at `address` up to date when `list` is

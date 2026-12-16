@@ -637,7 +637,7 @@ fn cut(this: This, wait: ValueWait) {
     let Some(current) = list.host.as_ref() else {
         return;
     };
-    list.state.flush_kept(current);
+    list.state.settle_before_close(current);
     if current.untouched() {
         list.gate.push(wait);
         return;
@@ -727,7 +727,7 @@ fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
     let Some(current) = list.host.as_ref() else {
         return;
     };
-    list.state.flush_kept(current);
+    list.state.settle_before_close(current);
     if list.gate.is_empty()
         && current.untouched()
         && let Some(last) = list.earlier.last()
@@ -909,6 +909,7 @@ fn take_recording(this: This) -> Option<TakenRecording> {
     });
     let gate = std::mem::take(&mut list.gate);
     let (uploads, state) = list.take_payload();
+    debug_assert_eq!(state.heap_pass_owed, 0);
     Some((host, earlier, gate, uploads, state))
 }
 
@@ -1110,7 +1111,7 @@ extern "system" fn close(this: This) -> HRESULT {
         // SAFETY: the title passes one of our lists; closed on its recording thread.
         let list = unsafe { recording(this) };
         if let Some(host) = list.host.as_ref() {
-            list.state.flush_kept(host);
+            list.state.settle_before_close(host);
             host.close_title();
         }
     }

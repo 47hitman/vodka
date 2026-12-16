@@ -259,7 +259,7 @@ fn quad_report(frames: f64) {
 }
 
 /// Default-on runtime optimization flag (mirrors Whiskey's `optimization`).
-fn opt_flag(name: &str) -> bool {
+pub(crate) fn opt_flag(name: &str) -> bool {
     std::env::var(name).map_or(true, |v| {
         !matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "0" | "false")
     })
@@ -505,6 +505,19 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     let list = crate::host::host().unwrap().new_list().unwrap();
     let heaps = [crate::descriptor::test_view_heap(), crate::descriptor::test_view_heap()];
     let mut state = Box::<State>::default();
+    if defer_wait() {
+        let second = crate::host::host().unwrap().new_list().unwrap();
+        let mut waiting = Box::<State>::default();
+        waiting.set_heaps(&[std::ptr::from_ref(heaps[0].as_ref()).cast()]);
+        let running = HEAP_PASS.running.lock().unwrap();
+        assert!(waiting.heap_buffers(&second).is_some());
+        assert_ne!(waiting.heap_pass_owed, 0);
+        drop(running);
+        waiting.settle_before_close(&second);
+        assert_eq!(waiting.heap_pass_owed, 0);
+        second.close();
+        second.release();
+    }
     for heap in &heaps {
         state.set_heaps(&[std::ptr::from_ref(heap.as_ref()).cast()]);
         let host = heap.host().unwrap();
@@ -684,7 +697,7 @@ pub(crate) struct State {
     place_slab: PlaceSlab,
     /// Cached `stage::region_in(&host.heap)` result for `self.heaps[0]`:
     /// `(title_heap_ptr, staged_here)`.
-    last_staged_heap: (usize, bool),
+    last_staged_heap: (usize, Option<(u32, u32)>),
     /// 1-entry MRU host command signature for `execute_indirect`, avoiding
     /// 3x thread-local `RefCell` scans per indirect draw.
     last_sig: (u32, u32, Option<CachedSig>),
@@ -771,6 +784,12 @@ pub(crate) struct State {
     /// (`promoted_srvs`, `promoted_table_srvs`, `promoted_bundle`, `promoted_cbvs`),
     /// invalidated in O(1) on any epoch, write, texture-readiness, heap, or reset change.
     promoted_stage_cache: PromotedStageCache,
+    /// Highest heap pass stamp this list part must observe before close.
+    pub(crate) heap_pass_owed: u64,
+    /// View heap handle captured when this list part owed a heap pass.
+    heap_pass_heap: usize,
+    /// Indices in the current pass's spans requiring notes outside the batch lock.
+    heap_use_notes: smallvec::SmallVec<[usize; 16]>,
 }
 
 /// Free-threaded D3D12 `IUnknown` hold buffered on `State` until list close/cut.
@@ -1339,6 +1358,7 @@ enum PromotedTake {
     Null,
 }
 
+#[inline(always)]
 fn promoted_take(got: crate::descriptor::stage::Got, steady_out: &mut bool) -> Option<PromotedTake> {
     use crate::descriptor::stage::Got;
     match got {
@@ -1416,7 +1436,7 @@ impl PendingStage {
 
 const PROMOTED_STAGE_SETS: usize = 64;
 const PROMOTED_STAGE_WAYS: usize = 2;
-const PROMOTED_STAGE_MAX_TABLES: usize = 4;
+pub(crate) const PROMOTED_STAGE_MAX_TABLES: usize = 4;
 const PROMOTED_STAGE_MAX_ARGS: usize = 24;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1533,8 +1553,24 @@ fn snapshot_table_slot(roots: &[Root], table_slots: &[SlotTable], slot: u8) -> O
     }
 }
 
+fn snapshot_promoted_slots(
+    slots: &[u8],
+    roots: &[Root],
+    table_slots: &[SlotTable],
+) -> Option<([PromotedTableSnapshot; PROMOTED_STAGE_MAX_TABLES], u8)> {
+    let mut tables = [PromotedTableSnapshot::default(); PROMOTED_STAGE_MAX_TABLES];
+    for (i, &slot) in slots.iter().enumerate() {
+        tables[i] = snapshot_table_slot(roots, table_slots, slot)?;
+    }
+    Some((tables, slots.len() as u8))
+}
+
+#[cfg(test)]
 fn collect_promoted_table_slots(
-    stage: &crate::pipeline::host::Stage,
+    srvs: &[(u8, u8, u32, u32, u32)],
+    table_srvs: &[(u8, u8, u32, u8, u32)],
+    bundle: Option<&crate::pipeline::host::BundlePlan>,
+    cbvs: &[(u8, u32, u32)],
     roots: &[Root],
     table_slots: &[SlotTable],
 ) -> Option<([PromotedTableSnapshot; PROMOTED_STAGE_MAX_TABLES], u8)> {
@@ -1556,24 +1592,24 @@ fn collect_promoted_table_slots(
         count += 1;
         true
     };
-    for &(_, table_slot, _, _, _) in &stage.promoted_srvs {
+    for &(_, table_slot, _, _, _) in srvs {
         if !add(table_slot) {
             return None;
         }
     }
-    for &(_, table_slot, _, _, _) in &stage.promoted_table_srvs {
+    for &(_, table_slot, _, _, _) in table_srvs {
         if !add(table_slot) {
             return None;
         }
     }
-    if let Some(bundle) = &stage.promoted_bundle {
+    if let Some(bundle) = bundle {
         for &(_, _, table_slot, _, _) in &bundle.entries {
             if !add(table_slot) {
                 return None;
             }
         }
     }
-    for &(table_slot, _, _) in &stage.promoted_cbvs {
+    for &(table_slot, _, _) in cbvs {
         if !add(table_slot) {
             return None;
         }
@@ -2592,7 +2628,7 @@ enum Source {
     Own(usize),
 }
 
-/// The staged slots (`crate::descriptor::stage::numbered`) a draw state's
+/// The staged slots (`crate::descriptor::stage::numbered_in`) a draw state's
 /// tables named in its host list, a bit each: named (the state's lists
 /// named the slot since it was made live, [`State::live`]), and made
 /// readable with nothing left to do at a later use in the list
@@ -3294,6 +3330,179 @@ pub(crate) fn input_report(frames: f64) {
         n(1)
     );
 }
+/// A list may keep recording behind a running pass, but cannot close until
+/// a pass at least as recent has published all its descriptor and refresh work.
+pub(crate) struct HeapPassGate {
+    completed: AtomicU64,
+    running: std::sync::Mutex<()>,
+}
+
+pub(crate) enum PassTurn<'a> {
+    Done,
+    Owed,
+    Run(PassRun<'a>),
+}
+
+pub(crate) struct PassRun<'a> {
+    gate: &'a HeapPassGate,
+    stamp: u64,
+    _lock: std::sync::MutexGuard<'a, ()>,
+}
+
+impl HeapPassGate {
+    const fn new() -> Self {
+        Self { completed: AtomicU64::new(0), running: std::sync::Mutex::new(()) }
+    }
+
+    fn turn(&self, stamp: u64, wait: bool) -> PassTurn<'_> {
+        if self.completed.load(Ordering::Acquire) >= stamp {
+            return PassTurn::Done;
+        }
+        let guard = if wait {
+            self.running.lock().unwrap_or_else(|e| e.into_inner())
+        } else {
+            match self.running.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return PassTurn::Owed,
+            }
+        };
+        if self.completed.load(Ordering::Relaxed) >= stamp {
+            return PassTurn::Done;
+        }
+        PassTurn::Run(PassRun { gate: self, stamp, _lock: guard })
+    }
+}
+
+impl PassRun<'_> {
+    fn finish(self) {
+        self.gate.completed.store(self.stamp, Ordering::Release);
+    }
+}
+
+static HEAP_PASS: HeapPassGate = HeapPassGate::new();
+pub(crate) static HEAP_PASS_OWED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static HEAP_PASS_SETTLE_WAITS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static HEAP_PASS_SETTLE_MICROS: AtomicU64 = AtomicU64::new(0);
+
+fn defer_wait() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| opt_flag("LARP_HEAP_PASS_DEFER_WAIT"))
+}
+
+#[cfg(test)]
+mod heap_pass_tests {
+    use super::{HeapPassGate, Ordering, PassRun, PassTurn};
+    use std::sync::Barrier;
+
+    fn start(gate: &HeapPassGate, stamp: u64) -> PassRun<'_> {
+        let PassTurn::Run(pass) = gate.turn(stamp, true) else { panic!("pass already complete") };
+        pass
+    }
+
+    #[test]
+    fn a_running_pass_is_owed_not_waited_for() {
+        let gate = HeapPassGate::new();
+        let owner = start(&gate, 1);
+        assert!(matches!(gate.turn(1, false), PassTurn::Owed));
+        assert_eq!(gate.completed.load(Ordering::Acquire), 0);
+        owner.finish();
+    }
+
+    #[test]
+    fn settle_waits_until_the_running_pass_finishes() {
+        let gate = HeapPassGate::new();
+        let ready = Barrier::new(2);
+        std::thread::scope(|scope| {
+            let owner = start(&gate, 7);
+            let waiter = scope.spawn(|| {
+                assert!(matches!(gate.turn(7, false), PassTurn::Owed));
+                ready.wait();
+                assert!(matches!(gate.turn(7, true), PassTurn::Done));
+                assert_eq!(gate.completed.load(Ordering::Acquire), 7);
+            });
+            ready.wait();
+            assert!(!waiter.is_finished());
+            owner.finish();
+        });
+    }
+
+    #[test]
+    fn settle_runs_the_pass_an_unwound_owner_left() {
+        let gate = HeapPassGate::new();
+        let result = std::panic::catch_unwind(|| {
+            let _owner = start(&gate, 5);
+            assert!(matches!(gate.turn(5, false), PassTurn::Owed));
+            panic!("owner unwound");
+        });
+        assert!(result.is_err());
+        assert!(gate.running.is_poisoned());
+        start(&gate, 5).finish();
+        assert!(matches!(gate.turn(5, true), PassTurn::Done));
+    }
+
+    #[test]
+    fn a_finished_stamp_is_never_run_again() {
+        let gate = HeapPassGate::new();
+        start(&gate, 7).finish();
+        let _owner = start(&gate, 8);
+        for stamp in 0..=7 {
+            for wait in [false, true] {
+                assert!(matches!(gate.turn(stamp, wait), PassTurn::Done));
+            }
+        }
+    }
+
+    #[test]
+    fn an_older_running_pass_leaves_the_newer_stamp_to_the_settler() {
+        let gate = HeapPassGate::new();
+        let owner = start(&gate, 3);
+        assert!(matches!(gate.turn(4, false), PassTurn::Owed));
+        owner.finish();
+        start(&gate, 4).finish();
+        assert_eq!(gate.completed.load(Ordering::Acquire), 4);
+    }
+
+    #[test]
+    fn an_unfinished_pass_is_not_published_on_drop() {
+        let gate = HeapPassGate::new();
+        drop(start(&gate, 1));
+        let PassTurn::Run(pass) = gate.turn(1, false) else { panic!("unfinished stamp lost") };
+        pass.finish();
+        assert_eq!(gate.completed.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn eight_recorders_run_each_stamp_once() {
+        use std::sync::atomic::AtomicUsize;
+        let gate = HeapPassGate::new();
+        let runs: Vec<_> = (0..10_000).map(|_| AtomicUsize::new(0)).collect();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for (i, count) in runs.iter().enumerate() {
+                        let stamp = i as u64 + 1;
+                        let turn = match gate.turn(stamp, false) {
+                            PassTurn::Owed => gate.turn(stamp, true),
+                            other => other,
+                        };
+                        match turn {
+                            PassTurn::Run(pass) => {
+                                count.fetch_add(1, Ordering::Relaxed);
+                                pass.finish();
+                            }
+                            PassTurn::Done => {}
+                            PassTurn::Owed => panic!("unsettled debt"),
+                        }
+                        assert!(gate.completed.load(Ordering::Acquire) >= stamp);
+                    }
+                });
+            }
+        });
+        assert!(runs.iter().all(|n| n.load(Ordering::Relaxed) == 1));
+    }
+}
+
 /// Passes over the view heap's buffer views for shaders that pick them by
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
@@ -4351,6 +4560,9 @@ impl State {
             bundle_slots,
             bundle_scratch,
             promoted_stage_cache,
+            heap_pass_owed,
+            heap_pass_heap,
+            heap_use_notes,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
@@ -4419,7 +4631,7 @@ impl State {
         own_table_cache.reuse();
         *last_list_view = (0, 0, 0);
         place_slab.clear();
-        *last_staged_heap = (0, false);
+        *last_staged_heap = (0, None);
         *last_sig = (0, 0, None);
         *tables_gone = false;
         upload_blocks.reuse();
@@ -4455,6 +4667,9 @@ impl State {
         *bundle_slots = SingleSlots::default();
         bundle_scratch.clear();
         promoted_stage_cache.invalidate();
+        *heap_pass_owed = 0;
+        *heap_pass_heap = 0;
+        heap_use_notes.clear();
     }
 
     /// Flushes buffered COM holds into `list`'s deferred holds under one lock
@@ -5750,8 +5965,8 @@ impl State {
                         unsafe { self.sent.set(list, compute, arg.param, arg.kind, arg.value) };
                     }
                     cached_promoted_slot = Some((set_idx, way_idx));
-                } else if let Some((tables, table_count)) =
-                    collect_promoted_table_slots(stage, roots, table_slots)
+                } else if let Some(slots) = stage.promoted_slots()
+                    && let Some((tables, table_count)) = snapshot_promoted_slots(slots, roots, table_slots)
                 {
                     pending_cache = Some(PendingStage::new(epoch, tables, table_count));
                 }
@@ -6350,33 +6565,56 @@ impl State {
         // frame.
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
-        // Publish the frame stamp only after all descriptor updates and refresh
-        // requests are recorded so concurrent list recorders on the same frame
-        // never skip the pass before refreshes are queued (larp #5504).
-        struct HeapPass<'a> {
-            completed: &'a AtomicU64,
-            stamp: u64,
-            _lock: std::sync::MutexGuard<'a, ()>,
-        }
-        impl<'a> HeapPass<'a> {
-            fn begin(completed: &'a AtomicU64, lock: &'a std::sync::Mutex<()>, frame: u64) -> Option<Self> {
-                let stamp = frame.saturating_add(1);
-                if completed.load(Ordering::Acquire) >= stamp {
-                    return None;
+        let stamp = crate::frame::current().saturating_add(1);
+        match HEAP_PASS.turn(stamp, !defer_wait()) {
+            PassTurn::Done => {}
+            PassTurn::Owed => {
+                self.heap_pass_owed = self.heap_pass_owed.max(stamp);
+                if self.heaps[0] != 0 {
+                    self.heap_pass_heap = self.heaps[0];
                 }
-                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                (completed.load(Ordering::Relaxed) < stamp).then_some(Self { completed, stamp, _lock: guard })
+                HEAP_PASS_OWED.fetch_add(1, Ordering::Relaxed);
             }
-            fn finish(self) {
-                self.completed.store(self.stamp, Ordering::Release);
+            PassTurn::Run(pass) => self.run_heap_pass(list, heap, host, pass),
+        }
+        Some(gpu)
+    }
+
+    /// Settle while this part is still open. A previous owner may have
+    /// unwound, or finished only an earlier frame's pass (larp #5504).
+    pub(crate) fn settle_before_close(&mut self, list: &HostList) {
+        self.flush_kept(list);
+        let owed = std::mem::take(&mut self.heap_pass_owed);
+        let owed_heap = std::mem::take(&mut self.heap_pass_heap);
+        if owed == 0 || HEAP_PASS.completed.load(Ordering::Acquire) >= owed {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let turn = HEAP_PASS.turn(owed, true);
+        HEAP_PASS_SETTLE_WAITS.fetch_add(1, Ordering::Relaxed);
+        HEAP_PASS_SETTLE_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        let heap_this = if self.heaps[0] != 0 {
+            self.heaps[0]
+        } else {
+            owed_heap
+        };
+        if let PassTurn::Run(pass) = turn
+            && heap_this != 0
+        {
+            let heap = crate::descriptor::heap(heap_this as This);
+            if let Some(host) = heap.host() {
+                self.run_heap_pass(list, heap, host, pass);
             }
         }
-        static FRAME: AtomicU64 = AtomicU64::new(0);
-        static WHOLE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let frame = crate::frame::current();
-        let Some(pass) = HeapPass::begin(&FRAME, &WHOLE_PASS, frame) else {
-            return Some(gpu);
-        };
+    }
+
+    fn run_heap_pass(
+        &mut self,
+        list: &HostList,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        pass: PassRun<'_>,
+    ) {
         let started = std::time::Instant::now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
@@ -6561,14 +6799,14 @@ impl State {
         let needs_owned_use = |shadow: &crate::shadow::Shadow| {
             cfg!(feature = "diagnostics") || shadow.fed() || shadow.has_uploaded()
         };
-        let mut held_fallback = false;
+        let notes = &mut self.heap_use_notes;
+        notes.clear();
         list.defer_refresh_batch(|batch| {
-            for (shadow, from, to) in spans.iter() {
+            for (i, (shadow, from, to)) in spans.iter().enumerate() {
                 if shadow.only_held() {
+                    batch.hold_plain(shadow);
                     if needs_owned_use(shadow) {
-                        held_fallback = true;
-                    } else {
-                        batch.hold_plain(shadow);
+                        notes.push(i);
                     }
                 } else {
                     let len = to - from;
@@ -6576,12 +6814,10 @@ impl State {
                 }
             }
         });
-        if held_fallback {
-            for (shadow, from, to) in spans.iter() {
-                if shadow.only_held() && needs_owned_use(shadow) {
-                    shadow.owned_use(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
-                }
-            }
+        // Open-lock and fed reads may take the list lock themselves.
+        for i in notes.drain(..) {
+            let (shadow, from, to) = &spans[i];
+            shadow.note_owned_use(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
         pass.finish();
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
@@ -6603,7 +6839,6 @@ impl State {
                 "buffer views picked by index: those of the heap made ready"
             );
         }
-        Some(gpu)
     }
 
     /// For the frame listing, after a dropped dispatch's line: its group
@@ -8530,7 +8765,7 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         heap: &crate::descriptor::Heap,
         heap_key: usize,
-        staged_here: bool,
+        staged_here: Option<(u32, u32)>,
         compute: bool,
         bundle: &crate::pipeline::host::BundlePlan,
         kind: ResourceType,
@@ -8729,7 +8964,7 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         heap: &crate::descriptor::Heap,
         heap_key: usize,
-        staged_here: bool,
+        staged_here: Option<(u32, u32)>,
         compute: bool,
         table_slot: u8,
         entry: u32,
@@ -8846,9 +9081,9 @@ impl State {
         let adapt = |actual| matches!((base_shape, actual), (7, 2) | (0x47, 0x42))
             && *ARRAYS.get_or_init(|| opt_flag("LARP_ARRAY_VIEWS"));
         // Fast path 2: staged descriptor in `HostHeap` (`stage::quick` 1-load check).
-        if staged_here
+        if let Some((base, slots)) = staged_here
             && let Some(q) = stage::quick(&r)
-            && let Some(n) = stage::numbered(q.index)
+            && let Some(n) = stage::numbered_in(base, slots, q.index)
             && self.seen.named.test(n)
             && self.seen.ready(list, n, kind, q.texture).is_some()
         {
@@ -8870,11 +9105,14 @@ impl State {
         // Fast path 3: `stage::take` + `readable` (first use of this view on this list).
         let mut already_readable = false;
         let mut raw_reinterpreted_srv = false;
-        let fallback_view = if staged_here {
-            match promoted_take(stage::take(&r, &self.live), steady_out)? {
+        let fallback_view = if let Some((base, slots)) = staged_here {
+            let Some(take) = promoted_take(stage::take(&r, &self.live), steady_out) else {
+                return None;
+            };
+            match take {
                 PromotedTake::Staged(taken) => {
                     let index = taken.index();
-                    let n = stage::numbered(index);
+                    let n = stage::numbered_in(base, slots, index);
                     if let Some(n) = n {
                         self.seen.named.set(n);
                     }
@@ -9053,7 +9291,7 @@ impl State {
         t: &crate::pipeline::Translated,
         plan: &crate::pipeline::host::Plan,
         compute: bool,
-        list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, bool, u64, u64)>,
+        list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, Option<(u32, u32)>, u64, u64)>,
         made: &mut Vec<(u8, u32)>,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
@@ -9105,7 +9343,7 @@ impl State {
         t: &crate::pipeline::Translated,
         plan: &crate::pipeline::host::Plan,
         compute: bool,
-        list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, bool, u64, u64)>,
+        list_ctx: Option<(&crate::descriptor::Heap, &crate::descriptor::host::HostHeap, usize, Option<(u32, u32)>, u64, u64)>,
         made: &mut Vec<(u8, u32)>,
         scratch: &mut TableScratch,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
@@ -9513,7 +9751,7 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         heap: &crate::descriptor::Heap,
         heap_key: usize,
-        staged_here: bool,
+        staged_here: Option<(u32, u32)>,
         (table, first, described): (u64, u32, Described),
         now: Counts,
         reads: Reads<'_>,
@@ -9785,7 +10023,7 @@ impl State {
                 // entries even if no single slots remain for a full rebuild.
                 let entry = state.list_entry(list, title(k), host, heap_key, staged_here, entry_kind(e), true, None, decoded)?;
                 changed |= built.resolve_deferred(i, k, &entry);
-            } else if let Some(lasts) = state.read_entry(list, built.words[k as usize], decoded, entry_kind(e)).ok()? {
+            } else if let Some(lasts) = state.read_entry(list, staged_here, built.words[k as usize], decoded, entry_kind(e)).ok()? {
                 built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
                 built.lasts_mask |= 1u8 << (lasts as u8);
                 built.owed -= 1;
@@ -9851,7 +10089,7 @@ impl State {
         title: Option<u32>,
         host: &crate::descriptor::host::HostHeap,
         heap_key: usize,
-        staged_here: bool,
+        staged_here: Option<(u32, u32)>,
         handle: u64,
         old: u32,
         word: u32,
@@ -9907,6 +10145,7 @@ impl State {
     fn read_entry(
         &mut self,
         list: &HostList,
+        staged_here: Option<(u32, u32)>,
         word: u32,
         record: Option<DecodedRecord>,
         kind: ResourceType,
@@ -9915,7 +10154,8 @@ impl State {
         if let Some(DecodedRecord::Staged(r)) = record
             && let Some(q) = stage::quick(&r)
             && q.index == word
-            && let Some(n) = stage::numbered(word)
+            && let Some((base, slots)) = staged_here
+            && let Some(n) = stage::numbered_in(base, slots, word)
         {
             if self.seen.named.test(n)
                 && let Some(lasts) = self.seen.ready(list, n, kind, q.texture)
@@ -10100,7 +10340,7 @@ impl State {
         title: Option<u32>,
         host: &crate::descriptor::host::HostHeap,
         heap_key: usize,
-        staged_here: bool,
+        staged_here: Option<(u32, u32)>,
         kind: ResourceType,
         read: bool,
         kept: Option<(Own, u32)>,
@@ -10142,10 +10382,10 @@ impl State {
         };
         // Named by the list already, with nothing left to make readable (or
         // nothing to make readable now: the stage does not read it).
-        if staged_here
+        if let Some((base, slots)) = staged_here
             && let Some(r) = &record
             && let Some(q) = stage::quick(r)
-            && let Some(n) = stage::numbered(q.index)
+            && let Some(n) = stage::numbered_in(base, slots, q.index)
             && self.seen.named.test(n)
         {
             let ready = self.seen.ready(list, n, kind, q.texture);
@@ -10175,8 +10415,8 @@ impl State {
                 crate::nullviews::note(crate::nullviews::buffer_why(crate::nullviews::last()), 0, 0, _view);
             }
         };
-        let view = match record {
-            Some(r) if staged_here => match stage::take(&r, &self.live) {
+        let view = match (record, staged_here) {
+            (Some(r), Some((base, slots))) => match stage::take(&r, &self.live) {
                 Got::Staged(taken) => {
                     // What its making noted (a structured view read raw).
                     #[cfg(feature = "diagnostics")]
@@ -10188,7 +10428,7 @@ impl State {
                         crate::nullviews::note(crate::nullviews::buffer_why(why), 0, 0, taken.view());
                     }
                     let index = taken.index();
-                    let n = stage::numbered(index);
+                    let n = stage::numbered_in(base, slots, index);
                     count_view(match (taken.made, taken.found) {
                         (true, _) => Sight::Made,
                         (false, Found::Table) => Sight::Table,
@@ -12776,6 +13016,24 @@ mod tests {
     }
 
     #[test]
+    fn a_direct_entry_restands_with_the_staged_slot_after_a_move() {
+        let mut built = Built { entries: vec![0], words: vec![0], at: vec![0], ..Default::default() };
+        let direct = Entry { word: 17, owed: false, lasts: Lasts::List, own: Own::View };
+        assert!(built.write_entry(0, 0, [0; 4], &direct));
+        built.owe();
+        let reads = Reads { named: &[], bits: &[1], picks: &[], slot_bits: None };
+        let now = Counts { moved: 1, ..Default::default() };
+        assert!(!built.reuse_standing(now, reads, 1, false, &[], |_, _| false));
+        let staged = Entry { word: 42, owed: false, lasts: Lasts::Textures, own: Own::None };
+        assert!(built.write_entry(0, 0, [0; 4], &staged));
+        built.owe();
+        built.counts = now;
+        assert!(built.reuse_standing(now, reads, 1, false, &[], |_, _| false));
+        assert_eq!(built.words, [42]);
+        assert_eq!(built.entries[0] >> OWN_SHIFT, Own::None as u32);
+    }
+
+    #[test]
     fn descriptor_rebuild_updates_the_binding_and_owed_work_with_or_without_snapshots() {
         // Entry zero names slot 65, in the second word of the owed mask.
         let mut built = Built::default();
@@ -13953,6 +14211,42 @@ mod lasts_tests {
 #[cfg(test)]
 mod promoted_stage_cache_tests {
     use super::*;
+
+    #[test]
+    fn precomputed_slots_equal_collected_slots() {
+        use crate::pipeline::host::{BundlePlan, promoted_slots};
+        let mut state = State::default();
+        for slot in 0..6 {
+            state.set_table_noted(false, slot, 0x2000 + u64::from(slot) * 32, Some(0xAA));
+        }
+        let roots = &state.graphics;
+        let tables = &state.table_slots[0];
+        let mut seed = 0x7145u32;
+        for distinct in 0..=6 {
+            for _ in 0..128 {
+                let mut srvs = Vec::new();
+                let mut table = Vec::new();
+                let mut bundle = BundlePlan { param: 0, count: 0, entries: Vec::new() };
+                let mut cbvs = Vec::new();
+                for i in 0..distinct * 4 {
+                    seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                    let slot = if i < distinct { i } else { seed % distinct } as u8;
+                    match seed >> 30 {
+                        0 => srvs.push((0, slot, i, 0, 0)),
+                        1 => table.push((0, slot, i, 0, 0)),
+                        2 => bundle.entries.push((0, 0, slot, i, 0)),
+                        _ => cbvs.push((slot, i, 0)),
+                    }
+                }
+                let bundle = (!bundle.entries.is_empty()).then_some(&bundle);
+                let old = collect_promoted_table_slots(&srvs, &table, bundle, &cbvs, roots, tables);
+                let new = promoted_slots(&srvs, &table, bundle, &cbvs)
+                    .and_then(|slots| snapshot_promoted_slots(&slots, roots, tables));
+                assert_eq!(new, old);
+                assert_eq!(new.is_some(), distinct <= PROMOTED_STAGE_MAX_TABLES as u32);
+            }
+        }
+    }
 
     fn make_epoch() -> PromotedStageEpoch {
         PromotedStageEpoch {

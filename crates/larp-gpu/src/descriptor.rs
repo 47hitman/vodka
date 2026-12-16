@@ -674,8 +674,11 @@ static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
 /// its high bits in [`SHAPE_INDEX`].
 fn shape_hash(shape: &Shape) -> u64 {
     let mut h = u64::from(shape.0);
-    for &word in shape.1.iter().chain(&shape.2) {
-        h = (h ^ u64::from(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    #[cfg(test)]
+    HASH_CALLS.set(HASH_CALLS.get() + 1);
+    for pair in shape.1.chunks_exact(2).chain(shape.2.chunks_exact(2)) {
+        let words = u64::from(pair[0]) | (u64::from(pair[1]) << 32);
+        h = (h ^ words).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         h ^= h >> 29;
     }
     h
@@ -751,43 +754,67 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+#[cfg(test)]
+thread_local! {
+    static HASH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+enum ShapeFound {
+    Number(u32),
+    Unnumbered(u64),
+}
+
 /// The number of `shape` ([`Views::shape`]): from the thread's own list
 /// where it is there, else from [`SHAPE_INDEX`], and under [`VIEWS`]' lock
 /// only for a shape that has none yet.
 fn shape_number(shape: Shape) -> Option<u32> {
-    #[cfg(feature = "diagnostics")]
-    let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let h = shape_hash(&shape);
+    match shape_lookup(&shape) {
+        ShapeFound::Number(n) => Some(n),
+        ShapeFound::Unnumbered(h) => number_new_shape(shape, h),
+    }
+}
+
+// Only append-only permanent numbers enter the cache. A hit also rules
+// out a ring name, without probing the global index.
+fn shape_lookup(shape: &Shape) -> ShapeFound {
+    let h = shape_hash(shape);
     let set = (h as usize) & (SHAPE_NUMBERS_SETS - 1);
     let known = SHAPE_NUMBERS.with_borrow_mut(|kept| {
         let ways = kept.get_mut(set)?;
-        if let Some(c) = &ways[0] && c.hash == h && c.shape == shape {
+        if let Some(c) = &ways[0] && c.hash == h && c.shape == *shape {
             return Some(c.number);
         }
-        if let Some(c) = &ways[1] && c.hash == h && c.shape == shape {
+        if let Some(c) = &ways[1] && c.hash == h && c.shape == *shape {
             let number = c.number;
             ways.swap(0, 1);
             return Some(number);
         }
         None
     });
-    if known.is_some() {
+    if let Some(n) = known {
         #[cfg(feature = "diagnostics")]
-        had(0);
-        return known;
+        SHAPES_NUMBERED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return ShapeFound::Number(n);
     }
-    let n = match shape_indexed(&shape, h) {
-        Ok(n) => {
-            #[cfg(feature = "diagnostics")]
-            had(1);
-            n
-        }
-        Err(_) => {
-            #[cfg(feature = "diagnostics")]
-            had(2);
-            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
-        }
+    let Ok(n) = shape_indexed(shape, h) else {
+        return ShapeFound::Unnumbered(h);
     };
+    #[cfg(feature = "diagnostics")]
+    SHAPES_NUMBERED[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    cache_shape(*shape, h, n);
+    ShapeFound::Number(n)
+}
+
+fn number_new_shape(shape: Shape, h: u64) -> Option<u32> {
+    #[cfg(feature = "diagnostics")]
+    SHAPES_NUMBERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let n = VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?;
+    cache_shape(shape, h, n);
+    Some(n)
+}
+
+fn cache_shape(shape: Shape, h: u64, n: u32) {
+    let set = (h as usize) & (SHAPE_NUMBERS_SETS - 1);
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
         if kept.is_empty() {
             kept.resize_with(SHAPE_NUMBERS_SETS, || [None, None]);
@@ -796,7 +823,6 @@ fn shape_number(shape: Shape) -> Option<u32> {
         ways[1] = ways[0].take();
         ways[0] = Some(CachedShape { hash: h, number: n, shape });
     });
-    Some(n)
 }
 
 /// Views named whole in their records since the start: constant buffer
@@ -1016,40 +1042,49 @@ fn words_for(mut view: View) -> [u32; 2] {
                 return words;
             }
         }
-        View::Placed(unordered, resource, desc) => {
-            *resource = crate::resource::placed_desc_key(resource);
+        View::Placed(unordered, _, desc) => {
             *desc = normalize_placed_desc(*unordered, desc);
-            let (shape, address) = shape_of(*unordered, resource, desc);
-            if crate::mips::is_handle(address)
-                && let Some(shape) = shape_number(shape)
-            {
-                return mip_words(shape, address);
-            }
-            if address >> PLACED_ADDRESS_BITS == 0 {
-                if !crate::mips::is_handle(address)
-                    && resource[0] == 1
-                    && setnames::enabled()
-                {
-                    let len = (u64::from(resource[4]) | u64::from(resource[5]) << 32).max(1);
-                    let hash = shape_hash(&shape);
-                    if shape_indexed(&shape, hash).is_err()
-                        && crate::regions::in_graphics_heap(address as usize, address.saturating_add(len) as usize)
-                        && !setnames::recurring(hash)
-                        && let Some(name) = setnames::name(&view)
-                    {
-                        return placed_words(setnames::FRAMED_SHAPE, name);
-                    }
-                }
-                if let Some(shape) = shape_number(shape) {
-                    #[cfg(feature = "diagnostics")]
-                    NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    return placed_words(shape, address);
-                }
-            }
+            return words_for_placed_normalized(&view);
         }
         _ => {}
     }
     VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+}
+
+/// The view descriptor is already normalized. Only the record uses the
+/// resource key: staging still sees the original resource description.
+fn words_for_placed_normalized(view: &View) -> [u32; 2] {
+    let View::Placed(unordered, resource, desc) = view else { unreachable!() };
+    let resource = crate::resource::placed_desc_key(resource);
+    let (shape, address) = shape_of(*unordered, &resource, desc);
+    let canonical = || View::Placed(*unordered, resource, *desc);
+    if crate::mips::is_handle(address) {
+        if let Some(n) = shape_number(shape) {
+            return mip_words(n, address);
+        }
+    } else if address >> PLACED_ADDRESS_BITS == 0 {
+        let number = match shape_lookup(&shape) {
+            ShapeFound::Number(n) => Some(n),
+            ShapeFound::Unnumbered(h) => {
+                if resource[0] == 1 && setnames::enabled() {
+                    let len = (u64::from(resource[4]) | u64::from(resource[5]) << 32).max(1);
+                    if crate::regions::in_graphics_heap(address as usize, address.saturating_add(len) as usize)
+                        && !setnames::recurring(h)
+                        && let Some(name) = setnames::name(&canonical())
+                    {
+                        return placed_words(setnames::FRAMED_SHAPE, name);
+                    }
+                }
+                number_new_shape(shape, h)
+            }
+        };
+        if let Some(n) = number {
+            #[cfg(feature = "diagnostics")]
+            NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return placed_words(n, address);
+        }
+    }
+    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(canonical())
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1657,8 +1692,7 @@ pub(crate) fn forget(resource: usize) {
             staged.push((i, generation));
         }
     }
-    // `take_kept` may hold `e.kept` while locking `VIEWS` in `view_at`, so
-    // entry retirement must happen after dropping `VIEWS`.
+    // Keep entry retirement outside the registry and release-log locks.
     drop(ended);
     drop(views);
     stage::retire_released(&staged);
@@ -1867,7 +1901,7 @@ pub(crate) extern "system" fn create_placed_srv(
             return;
         }
         crate::texevents::left(&view);
-        placed_record(handle, view);
+        placed_record(handle, &view);
     }
 }
 
@@ -1941,7 +1975,7 @@ pub(crate) extern "system" fn create_placed_uav(
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
-        placed_record(handle, View::Placed(true, resource, normalize_placed_desc(true, &desc)));
+        placed_record(handle, &View::Placed(true, resource, normalize_placed_desc(true, &desc)));
     }
 }
 
@@ -1949,13 +1983,12 @@ pub(crate) extern "system" fn create_placed_uav(
 /// its host view made now, by the calling thread, and its record carries
 /// the slot, or it reads bytes of the fed heap and its record carries their
 /// place ([`Record::carried`], `stage::carry`).
-fn placed_record(handle: u64, view: View) {
+fn placed_record(handle: u64, view: &View) {
     if handle == 0 {
         return;
     }
-    let host = view.clone();
-    let [i, generation] = words_for(view);
-    let carried = stage::carry(&host, i, generation);
+    let [i, generation] = words_for_placed_normalized(view);
+    let carried = stage::carry(view, i, generation);
     write_words(handle, i, generation, Some(carried));
     // With the padding normalized ([`normalize_placed_desc`]) a view of a
     // texture placed where one of the same shape was gets the record that
@@ -2336,6 +2369,163 @@ mod placed_view_tests {
         assert_eq!(read_record::<8>(handle), [VIEW_TAG, 17, 23, 1, 2, 3, 4, 5]);
         write_words_in_table(handle, 31, 41, None);
         assert_eq!(slot, [VIEW_TAG, 31, 41, 1, 2, 3, 4, 5]);
+    }
+
+    // Reference order before the cache-first lookup, including the second
+    // probe on permanent buffer hits.
+    fn old_placed_words(mut view: View) -> [u32; 2] {
+        match &mut view {
+            View::Placed(unordered, resource, desc) => {
+                *resource = crate::resource::placed_desc_key(resource);
+                *desc = normalize_placed_desc(*unordered, desc);
+                let (shape, address) = shape_of(*unordered, resource, desc);
+                if crate::mips::is_handle(address)
+                    && let Some(shape) = shape_number(shape)
+                {
+                    return mip_words(shape, address);
+                }
+                if address >> PLACED_ADDRESS_BITS == 0 {
+                    if !crate::mips::is_handle(address)
+                        && resource[0] == 1
+                        && setnames::enabled()
+                    {
+                        let len = (u64::from(resource[4]) | u64::from(resource[5]) << 32).max(1);
+                        let hash = shape_hash(&shape);
+                        if shape_indexed(&shape, hash).is_err()
+                            && crate::regions::in_graphics_heap(address as usize, address.saturating_add(len) as usize)
+                            && !setnames::recurring(hash)
+                            && let Some(name) = setnames::name(&view)
+                        {
+                            return placed_words(setnames::FRAMED_SHAPE, name);
+                        }
+                    }
+                    if let Some(shape) = shape_number(shape) {
+                        #[cfg(feature = "diagnostics")]
+                        NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return placed_words(shape, address);
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        VIEWS.lock().unwrap().entry(view)
+    }
+
+    #[test]
+    fn normalization_is_idempotent_for_all_view_dimensions() {
+        for unordered in [false, true] {
+            for dimension in (0..=12).chain([u32::MAX]) {
+                let mut desc = std::array::from_fn(|i| 0xa000_0000 + i as u32);
+                desc[1] = dimension;
+                let once = normalize_placed_desc(unordered, &desc);
+                assert_eq!(normalize_placed_desc(unordered, &once), once);
+            }
+        }
+    }
+
+    fn placed_sample(unordered: bool, buffer: bool, address: u64, format: u32) -> View {
+        let mut resource = [0; 14];
+        resource[0] = if buffer { 1 } else { 3 };
+        resource[1] = 123;
+        resource[4] = 256;
+        resource[13] = 456;
+        let mut desc = [0x1234; 16];
+        desc[0] = format;
+        desc[1] = if buffer { 1 } else { 4 };
+        desc[10] = address as u32;
+        desc[11] = (address >> 32) as u32;
+        View::Placed(unordered, resource, desc)
+    }
+
+    #[test]
+    fn placed_records_match_the_previous_path() {
+        // The ring policy, frame counter and monotonic shape table are global.
+        const CHILD: &str = "TEST_LARP_SHAPE_POLICY";
+        let Ok(policy) = std::env::var(CHILD) else {
+            for setting in ["0", "1"] {
+                let out = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "descriptor::placed_view_tests::placed_records_match_the_previous_path"])
+                    .env(CHILD, setting)
+                    .env("LARP_VIEW_SHAPES", setting)
+                    .env("LARP_VIEW_SHAPES_FRAMES", "2")
+                    .output().unwrap();
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(out.status.success() && stdout.contains("1 passed;"), "{stdout} {}", String::from_utf8_lossy(&out.stderr));
+            }
+            return;
+        };
+        let enabled = policy == "1";
+        assert_eq!(setnames::enabled(), enabled);
+        const BASE: u64 = 0x3000_0000;
+        crate::regions::reserved(BASE as usize, 65536, 0, 0x27, 0, false);
+        let compare = |view: View, ring: bool| {
+            let View::Placed(uav, resource, desc) = &view else { unreachable!() };
+            let normalized = View::Placed(*uav, *resource, normalize_placed_desc(*uav, desc));
+            let [i, g] = words_for_placed_normalized(&normalized);
+            assert_eq!(setnames::is_name(g, payload(i, g)), ring);
+            let decoded = view_at(i, g).unwrap();
+            for [other, generation] in [old_placed_words(view.clone()), words_for(view)] {
+                if ring {
+                    // Each write acquires a fresh ring name for the same view.
+                    assert!(setnames::is_name(generation, payload(other, generation)));
+                    assert_eq!(view_at(other, generation).as_ref(), Some(&decoded));
+                } else {
+                    assert_eq!([other, generation], [i, g]);
+                }
+            }
+            g >> KIND_SHIFT
+        };
+        for frame in 0..2 {
+            for uav in [false, true] {
+                for buffer in [false, true] {
+                    assert_eq!(compare(placed_sample(uav, buffer, BASE, 17), enabled && buffer && frame == 0), PLACED);
+                    assert_eq!(compare(placed_sample(uav, buffer, crate::mips::HANDLE | 0x1000012, 18), false), MIP);
+                    assert_eq!(compare(placed_sample(uav, buffer, 1 << 40, 19), false), 0);
+                }
+            }
+            if frame == 0 {
+                // Origin poll with a token even on timeout advances the ring frame.
+                crate::frame::wait(std::ptr::null(), 0, 0, std::ptr::null(), 2, std::ptr::null_mut());
+            }
+        }
+        VIEWS.lock().unwrap().shapes = SHAPES;
+        assert_eq!(compare(placed_sample(false, false, BASE, 20), false), 0);
+        assert_eq!(compare(placed_sample(true, true, 0x10000, 21), false), 0);
+    }
+
+    #[test]
+    fn permanent_placed_path_hashes_once() {
+        let mut view = placed_sample(false, true, 0x10000, 0xfef0);
+        let View::Placed(_, _, desc) = &mut view else { unreachable!() };
+        *desc = normalize_placed_desc(false, desc);
+        let words = words_for_placed_normalized(&view);
+        assert_eq!(words[1] >> KIND_SHIFT, PLACED);
+        for cold in [true, false] {
+            if cold {
+                SHAPE_NUMBERS.with_borrow_mut(Vec::clear);
+            }
+            HASH_CALLS.set(0);
+            assert_eq!(words_for_placed_normalized(&view), words);
+            assert_eq!(HASH_CALLS.get(), 1);
+        }
+    }
+
+    #[test]
+    fn simultaneous_inserts_give_one_permanent_number() {
+        let shape = (true, [0xfedc_ba98; 14], [0x89ab_cdef; 14]);
+        let both = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            let insert = || {
+                let found = shape_lookup(&shape);
+                both.wait();
+                let ShapeFound::Unnumbered(h) = found else { panic!("shape already present") };
+                number_new_shape(shape, h).unwrap()
+            };
+            let other = scope.spawn(insert);
+            let n = insert();
+            assert_eq!(other.join().unwrap(), n);
+            assert_eq!(shape_at(n as usize), Some(&shape));
+        });
     }
 
     #[test]

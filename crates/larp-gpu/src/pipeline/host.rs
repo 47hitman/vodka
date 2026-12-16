@@ -652,6 +652,9 @@ pub(crate) fn table_srv_range_flags(
 /// What a bind of a stage reads of its program alone, laid out once when
 /// the host pipeline is made (`crate::draw`'s `bind` and `table_lists`).
 pub(crate) struct Plan {
+    /// Derived from the finished stage, shared by pipelines using this
+    /// translation. Root parameter numbers vary, title table slots do not.
+    promoted_slots: OnceLock<Option<smallvec::SmallVec<[u8; 4]>>>,
     /// It reads its view tables through lists (`t<SLOT_TABLES>`).
     pub(crate) lists: bool,
     /// It reads title memory by address (`t<SLOT_MEMORY>`); it traces a
@@ -779,6 +782,7 @@ impl Plan {
             })
             .collect();
         Plan {
+            promoted_slots: OnceLock::new(),
             lists: host.root_srvs.contains(&SLOT_TABLES),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
@@ -795,7 +799,33 @@ impl Plan {
     }
 }
 
+pub(crate) fn promoted_slots(
+    srvs: &[(u8, u8, u32, u32, u32)],
+    table_srvs: &[(u8, u8, u32, u8, u32)],
+    bundle: Option<&BundlePlan>,
+    cbvs: &[(u8, u32, u32)],
+) -> Option<smallvec::SmallVec<[u8; 4]>> {
+    let mut slots = smallvec::SmallVec::new();
+    for slot in srvs.iter().map(|v| v.1)
+        .chain(table_srvs.iter().map(|v| v.1))
+        .chain(bundle.into_iter().flat_map(|b| b.entries.iter().map(|v| v.2)))
+        .chain(cbvs.iter().map(|v| v.0))
+    {
+        if !slots.contains(&slot) {
+            if slots.len() == crate::draw::PROMOTED_STAGE_MAX_TABLES {
+                return None;
+            }
+            slots.push(slot);
+        }
+    }
+    Some(slots)
+}
+
 impl Stage {
+    pub(crate) fn promoted_slots(&self) -> Option<&[u8]> {
+        self.plan.promoted_slots.get()?.as_deref()
+    }
+
     pub(crate) fn translated(&self) -> &Translated {
         if self.lean {
             self.shader.unpromoted_translated(self.quad)
@@ -991,7 +1021,19 @@ impl HostPipeline {
                 tracing::info!(?shaders, "sun-tile guard active: using unpromoted bindings");
             });
         }
-        Self::build(shaders, g, quad, false, if guarded { LeanStages::All } else { LeanStages::None })
+        let pipeline = Self::build(shaders, g, quad, false, if guarded { LeanStages::All } else { LeanStages::None })?;
+        // Derive bind-only metadata after all root-budget and fallback retries.
+        for stage in &pipeline.stages {
+            stage.plan.promoted_slots.get_or_init(|| {
+                promoted_slots(
+                    &stage.promoted_srvs,
+                    &stage.promoted_table_srvs,
+                    stage.promoted_bundle.as_ref(),
+                    &stage.promoted_cbvs,
+                )
+            });
+        }
+        Some(pipeline)
     }
 
     /// With `fallback`, replaced stages run their translation instead; with
