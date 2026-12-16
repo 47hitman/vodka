@@ -1942,6 +1942,8 @@ fn elastic_arm(arena: u64) {
 /// bounds, the pool's use `used`, refusals for the budget this frame,
 /// `calm` frames without any, and the card's use against its target, of it
 /// `room` free in the texture heaps for the pool's next textures.
+/// If growth cannot use that room, being over target takes precedence
+/// over continued refusals.
 #[allow(clippy::too_many_arguments)]
 fn elastic_next(
     budget: u64,
@@ -1954,10 +1956,12 @@ fn elastic_next(
     room: u64,
     target: u64,
 ) -> u64 {
-    if refused > 0 && card.saturating_sub(room) + ELASTIC_STEP <= target && budget < most {
-        return (budget + ELASTIC_STEP).min(most);
+    // Hold at the ceiling while a step still fits. Falling through there
+    // would shrink and then regrow on identical samples above target.
+    if refused > 0 && card.saturating_sub(room) + ELASTIC_STEP <= target && budget <= most {
+        return budget.saturating_add(ELASTIC_STEP).min(most);
     }
-    if budget > base && refused == 0 && (calm >= ELASTIC_CALM || card > target) {
+    if budget > base && ((refused == 0 && calm >= ELASTIC_CALM) || card > target) {
         // Never under the pool's use, rounded up to a step.
         let floor = base.max(used.div_ceil(ELASTIC_STEP) * ELASTIC_STEP);
         return budget.saturating_sub(ELASTIC_STEP).max(floor).min(budget);
@@ -2137,6 +2141,28 @@ mod tests {
             assert_eq!(apply_elastic_step(t, step), Some(base));
             assert_eq!(t.budget(), base);
         });
+    }
+
+    #[test]
+    fn elastic_shrinks_past_target_despite_refusals_and_stops_at_the_floor() {
+        let step = ELASTIC_STEP;
+        let base = 2 * step;
+        let target = 10 * step;
+        let next = |budget, used, card, room| elastic_next(budget, base, 6 * step, used, 1, 0, card, room, target);
+        let used = base + 1;
+        let raised = 5 * step;
+        let over = target + 1;
+        assert_eq!(next(raised, used, over, 0), 4 * step);
+        assert_eq!(next(4 * step, used, over, 0), 3 * step);
+        assert_eq!(next(3 * step, used, over, 0), 3 * step);
+        assert_eq!(next(base, 0, over, 0), base);
+        assert_eq!(next(raised, used, target, 0), raised);
+        // Growth still takes precedence when a full step fits in reusable space.
+        assert_eq!(next(raised, used, over, step), raised - step);
+        let ceiling = next(raised, used, over, step + 1);
+        assert_eq!(ceiling, raised + step);
+        assert_eq!(next(ceiling, used, over, step + 1), ceiling);
+        assert_eq!(next(ceiling, used, over, 0), raised);
     }
 
     #[test]
