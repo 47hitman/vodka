@@ -2047,14 +2047,7 @@ fn adapter_luid(desc: &DXGI_ADAPTER_DESC1) -> String {
 }
 
 fn driver_labels(vendor: u32, version: Option<u64>) -> (String, Option<String>) {
-    let Some(v) = version.filter(|&v| v != 0) else { return ("unknown".into(), None) };
-    let [a, b, c, d] = [48, 32, 16, 0].map(|shift| (v >> shift) & 0xffffu64);
-    // Match the launcher's validation of the five-digit NVIDIA suffix.
-    let release = (vendor == 0x10de && a != 0 && c % 10 != 0 && d <= 9999).then(|| {
-        let digits = c % 10 * 10000 + d;
-        format!("{}.{:02}", digits / 100, digits % 100)
-    });
-    (format!("{a}.{b}.{c}.{d}"), release)
+    crate::vendor::driver_labels(vendor, version)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

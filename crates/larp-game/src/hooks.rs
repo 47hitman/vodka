@@ -468,6 +468,16 @@ pub struct RainHeightRange {
     pub range_at: usize,
 }
 
+/// Fixed instance array and its sole append routine (#2700, @sanleesam #3217).
+#[derive(Debug, Clone, Copy)]
+pub struct InstanceList {
+    pub add: Function,
+    /// Start of the 32-byte records, relative to the image.
+    pub first: usize,
+    /// RVA of the next-record pointer immediately after the array.
+    pub end_at: usize,
+}
+
 /// Title functions the copy-back replacements call, by offset in the image.
 #[derive(Debug, Clone, Copy)]
 pub struct CopyBackCalls {
@@ -1249,6 +1259,7 @@ pub struct Hooks {
     pub video_planes: Option<VideoPlanes>,
     pub heap_events: Option<HeapEvents>,
     pub rain_height_range: Option<RainHeightRange>,
+    pub instance_list: Option<InstanceList>,
     pub speech: Option<Speech>,
     pub spatial_audio_init: Option<SpatialAudioInit>,
     /// Send the mixer's zero-output branch through the stream manager's lock release.
@@ -1966,6 +1977,15 @@ const HOOKS: &[Hooks] = &[Hooks {
         draw_record_at: 0x60,
         draw_record: 92,
     }),
+    instance_list: Some(InstanceList {
+        add: Function {
+            rva: 0x25E_6310,
+            entry: &[0x56, 0x57, 0x53, 0xB8, 0x20, 0x00, 0x00, 0x00],
+            rip_relative: &[],
+        },
+        first: 0x940_BFF0,
+        end_at: 0x957_F170,
+    }),
     rain_height_range: Some(RainHeightRange {
         // push rsi, rdi; sub rsp, 38h.
         prepare: Function { rva: 0x200_E050, entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x38], rip_relative: &[] },
@@ -2324,6 +2344,19 @@ pub fn hooks(blake3_hex: &str) -> Option<&'static Hooks> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instance_list_requires_the_complete_retail_hash() {
+        let hash = retail().blake3;
+        let list = hooks(hash).unwrap().instance_list.unwrap();
+        assert!(hooks(&hash[..63]).is_none());
+        assert!(hooks(&format!("{hash}0")).is_none());
+        assert!(hooks(&format!("0{}", &hash[1..])).is_none());
+        assert_eq!(list.add.rva, 0x25E_6310);
+        assert_eq!(list.add.entry, [0x56, 0x57, 0x53, 0xB8, 32, 0, 0, 0]);
+        assert!(list.add.rip_relative.is_empty());
+        assert_eq!(list.end_at - list.first, 47_500 * 32);
+    }
 
     #[test]
     fn weather_hook_table_is_consistent() {

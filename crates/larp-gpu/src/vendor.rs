@@ -72,6 +72,7 @@ pub(crate) struct HostPolicy {
     // Queried only for the native Blackwell shadow workaround.
     pub driver_version: Option<u64>,
     pub shadow_od: bool,
+    pub journal_startup_psos: bool,
     pub static_sampler_order_nvidia: bool,
     pub adaptive_driver_cache: bool,
     pub skip_amd_glass_prepass: bool,
@@ -127,6 +128,7 @@ impl HostPolicy {
             family,
             driver_version,
             shadow_od: affected_shadow_driver(driver_version),
+            journal_startup_psos: amd && wine,
             static_sampler_order_nvidia: native_nvidia,
             adaptive_driver_cache: native_nvidia,
             skip_amd_glass_prepass: amd && !glass.unwrap_or(family == GpuFamily::Rdna3),
@@ -185,6 +187,7 @@ impl HostPolicy {
     fn log(&self) {
         let quirks = [
             (self.shadow_od, "shadow-od"),
+            (self.journal_startup_psos, "journal-startup-psos"),
             (self.static_sampler_order_nvidia, "sampler-order"),
             (self.adaptive_driver_cache, "adaptive-cache"),
             (self.skip_amd_glass_prepass, "skip-glass"),
@@ -228,6 +231,18 @@ impl HostPolicy {
             "host device: vendor policy"
         );
     }
+}
+
+/// Formats a DXGI UMD driver version and, for NVIDIA adapters, its five-digit
+/// consumer release suffix matching the launcher's diagnostics formatter.
+pub(crate) fn driver_labels(vendor: u32, version: Option<u64>) -> (String, Option<String>) {
+    let Some(v) = version.filter(|&v| v != 0) else { return ("unknown".into(), None) };
+    let [a, b, c, d] = [48, 32, 16, 0].map(|shift| (v >> shift) & 0xffffu64);
+    let release = (Vendor::from(vendor) == Vendor::Nvidia && a != 0 && c % 10 != 0 && d <= 9999).then(|| {
+        let digits = c % 10 * 10000 + d;
+        format!("{}.{:02}", digits / 100, digits % 100)
+    });
+    (format!("{a}.{b}.{c}.{d}"), release)
 }
 
 static HOST: OnceLock<HostPolicy> = OnceLock::new();
@@ -497,6 +512,16 @@ mod tests {
     }
 
     #[test]
+    fn startup_journal_follows_the_selected_adapter() {
+        for pci in [AMD, NVIDIA, 0x8086, 0x1234] {
+            for wine in [false, true] {
+                let p = defaults(pci, 0, wine);
+                assert_eq!(p.journal_startup_psos, pci == AMD && wine);
+            }
+        }
+    }
+
+    #[test]
     fn compaction_default_follows_the_vendor_policy_and_the_variable() {
         for (pci, id) in [
             (NVIDIA, 0x2684), (AMD, 0x73df), (AMD, 0x744c), (AMD, 0x7550),
@@ -625,10 +650,12 @@ mod tests {
         let (vendor, device) =
             [(AMD, 0x73df), (AMD, 0x7550), (NVIDIA, 0x2684), (0x8086, 0x7550)][index.parse::<usize>().unwrap()];
         assert_eq!(policy().vendor, Vendor::Other(0));
+        assert!(!policy().journal_startup_psos);
         let selected = init(vendor, device, "", Some(32), || None);
         assert!(std::ptr::eq(selected, policy()));
         assert!(std::ptr::eq(selected, init(0, 0, "", Some(64), || panic!())));
         assert_eq!(selected.vendor, Vendor::from(vendor));
+        assert_eq!(selected.journal_startup_psos, vendor == AMD && crate::host::on_wine());
         assert_eq!(emit::host_nvidia(), vendor == NVIDIA);
         assert_eq!(emit::host_is_amd(), vendor == AMD);
         assert_eq!(emit::host_is_rdna2(), selected.family == GpuFamily::Rdna2);
