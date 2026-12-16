@@ -556,6 +556,7 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         .collect::<Vec<_>>()
         .join(", ");
     let free = mb(a.free[crate::hostmem::Place::Card as usize]);
+    let rt = crate::rt::memory();
     #[cfg(windows)]
     let [ram_mb, committed_mb, pc_ram_free_mb, pc_commit_free_mb] = host_memory_mb();
     #[cfg(not(windows))]
@@ -589,6 +590,21 @@ fn summary(level: u32, pool: u64, pool_budget: u64, refused: u64, f: Figures, in
         // (Each host pipeline's code lies in the card's memory in no pool:
         // what the driver holds grows with them.)
         pipelines = { let [made, loaded, ..] = crate::pipeline::host_counts(); made + loaded },
+        rt_slabs = mb(rt.slabs),
+        rt_leased = mb(rt.leased),
+        rt_slab_count = rt.slab_count,
+        rt_own_slabs = rt.own_slabs,
+        rt_title_in_slabs = mb(rt.title_in_slabs),
+        rt_positions_held = mb(rt.positions_held),
+        rt_positions_used = mb(rt.positions_used),
+        rt_blocks_held = mb(rt.blocks_held),
+        rt_transient = mb(rt.transient),
+        rt_live_tables = mb(rt.live_tables),
+        compact_unread = rt.compact_unread,
+        compacted = rt.compacted,
+        compacted_from_mb = mb(rt.compacted_from),
+        compacted_to_mb = mb(rt.compacted_to),
+        compactions_abandoned = rt.compactions_abandoned,
         "card memory summary"
     );
     #[cfg(feature = "diagnostics")]

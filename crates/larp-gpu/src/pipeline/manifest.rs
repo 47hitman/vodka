@@ -239,6 +239,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_LIGHTING_PROF",
     "LARP_P11_SPLIT",
     "LARP_RT_PHASE_BOOST",
+    "LARP_RT_COMPACT_PREBUILT",
+    "LARP_RT_COMPACT_MOST",
+    "LARP_RT_SLAB_HEAPS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
@@ -1019,6 +1022,21 @@ mod tests {
             "LARP_MFG_UNLOCKER", "LARP_RT", "LARP_AMD_GLASS_PREPASS", "VKD3D_CONFIG",
         ] {
             assert!(with(key).is_none(), "{key} must stay in the identity");
+        }
+    }
+
+    #[test]
+    fn rt_memory_settings_preserve_blob_and_manifest_identity() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        for key in ["LARP_RT_COMPACT_PREBUILT", "LARP_RT_COMPACT_MOST", "LARP_RT_SLAB_HEAPS"] {
+            assert!(!affects_blobs(OsStr::new(key)));
+            for value in ["0", "1", "256"] {
+                let mut changed = base.clone();
+                changed.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
+                assert_eq!(base.identity(), changed.identity());
+                assert_eq!(decode(&bytes, &changed.identity()).unwrap().get(&name(1)), Some(&name(2)));
+            }
         }
     }
 

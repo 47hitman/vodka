@@ -79,7 +79,7 @@ const OVER_BUDGET_IDLE_MS: u64 = 1_000;
 /// of 16 MiB of their own a 6 GB card still kept 13 of them with 125-145 MB
 /// free after the world loaded. In 4 MiB heaps: 39 heaps holding 15-38 MB
 /// free, about 90 MB back to the texture streamer, fps unchanged (#5692).
-const FIXED_TILE_HEAP: u64 = 4 << 20;
+pub(crate) const FIXED_TILE_HEAP: u64 = 4 << 20;
 
 /// Where a buffer's memory is and how it is reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -967,6 +967,28 @@ mod tests {
     }
 
     #[test]
+    fn a_ray_tracing_slab_goes_to_a_fixed_heap() {
+        assert_eq!(slab_kind(4 << 20, false, true), Some(Kind::CardTilesFixed));
+        assert_eq!(slab_kind(4 << 20, false, false), Some(Kind::Card));
+    }
+
+    #[test]
+    fn a_slab_of_its_own_is_committed() {
+        for size in [(2 << 20) + 256, 4 << 20, 9 << 20] {
+            assert_eq!(slab_kind(size, true, true), None);
+            assert_eq!(slab_kind(size, true, false), Some(Kind::Card));
+        }
+    }
+
+    #[test]
+    fn other_pools_and_sizes_are_unchanged() {
+        for size in [1 << 20, FIXED_TILE_HEAP - 256, FIXED_TILE_HEAP + 256] {
+            assert_eq!(slab_kind(size, false, true), Some(Kind::Card));
+        }
+        assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::Geometry, FIXED_TILE_HEAP), Kind::Card);
+    }
+
+    #[test]
     fn buffer_heap_override_preserves_placement_and_other_pools() {
         for automatic in [heap_size_for(0), heap_size_for(6 << 30), heap_size_for(12 << 30)] {
             for (raw, mb) in [(" 32 ", 32), ("64", 64), ("128", 128)] {
@@ -1116,6 +1138,29 @@ impl Piece {
             give(piece.kind, piece.heap, piece.at, piece.len);
         }
         left
+    }
+}
+
+/// Only structure slabs opt into this route. A scratch buffer or title
+/// block of exactly the same size still belongs to the general card heaps.
+/// An own slab has a single long-lived occupant, even if exactly 4 MiB.
+pub(crate) fn rt_slab_kind(size: u64, own: bool) -> Option<Kind> {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let enabled = *ENABLED.get_or_init(|| {
+        !std::env::var("LARP_RT_SLAB_HEAPS").is_ok_and(|v| v.trim() == "0")
+    });
+    slab_kind(size, own, enabled)
+}
+
+fn slab_kind(size: u64, own: bool, enabled: bool) -> Option<Kind> {
+    if !enabled {
+        Some(Kind::Card)
+    } else if own {
+        None
+    } else if size == FIXED_TILE_HEAP {
+        Some(fixed_kind(Kind::Card, crate::hostmem::Pool::RayTracing, size))
+    } else {
+        Some(Kind::Card)
     }
 }
 

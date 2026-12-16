@@ -87,6 +87,7 @@ pub(crate) struct HostPolicy {
     pub limit_pager_budget: bool,
     pub drop_unbuilt_rt: bool,
     pub keep_blas_compaction: bool,
+    pub compact_prebuilt_rt: bool,
     pub keep_updatable_rt_whole: bool,
     pub order_rt_position_copies: bool,
     // Snapshot for reporting. The translator owns this switch and its override.
@@ -143,6 +144,13 @@ impl HostPolicy {
             limit_pager_budget: nvidia_wine,
             drop_unbuilt_rt: drop_unbuilt_for(amd, setting("LARP_DROP_UNBUILT_RT").as_deref()),
             keep_blas_compaction: amd,
+            // Restrict the default to native NVIDIA. Clancy reported device
+            // loss on the RX 9000 series during prebuilt copies.
+            compact_prebuilt_rt: match setting("LARP_RT_COMPACT_PREBUILT").as_deref().map(str::trim) {
+                Some("0") => false,
+                Some("1") => true,
+                _ => native_nvidia,
+            },
             keep_updatable_rt_whole: nvidia_wine,
             order_rt_position_copies: nvidia_wine,
             bvh_fences: amd,
@@ -190,6 +198,7 @@ impl HostPolicy {
             (self.limit_pager_budget, "pager-cap"),
             (self.drop_unbuilt_rt, "drop-unbuilt-rt"),
             (self.keep_blas_compaction, "blas-compaction"),
+            (self.compact_prebuilt_rt, "compact-prebuilt-rt"),
             (self.keep_updatable_rt_whole, "whole-updatable-rt"),
             (self.order_rt_position_copies, "order-position-copies"),
             (self.bvh_fences, "bvh-fences"),
@@ -484,6 +493,25 @@ mod tests {
             let family = GpuFamily::detect(Vendor::Amd, id, "");
             assert_eq!(family == Rdna2, emit::rdna2_device(id), "{id:#06x}");
             assert_eq!(family == Rdna4, matches!(id, 0x7550 | 0x7590), "{id:#06x}");
+        }
+    }
+
+    #[test]
+    fn compaction_default_follows_the_vendor_policy_and_the_variable() {
+        for (pci, id) in [
+            (NVIDIA, 0x2684), (AMD, 0x73df), (AMD, 0x744c), (AMD, 0x7550),
+            (AMD, 0xffff), (0x8086, 0x7550), (0x1234, 0),
+        ] {
+            for wine in [false, true] {
+                let default = pci == NVIDIA && !wine;
+                assert_eq!(defaults(pci, id, wine).compact_prebuilt_rt, default);
+                for (value, expected) in [(" 1 ", true), ("0", false), ("unknown", default)] {
+                    let p = HostPolicy::detect(Vendor::from(pci), id, "", wine, || None, |key| {
+                        (key == "LARP_RT_COMPACT_PREBUILT").then(|| value.to_owned()).ok_or(VarError::NotPresent)
+                    });
+                    assert_eq!(p.compact_prebuilt_rt, expected);
+                }
+            }
         }
     }
 
