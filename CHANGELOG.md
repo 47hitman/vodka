@@ -29,6 +29,15 @@
 
 Thanks to VGLALALA (@ddxsuperman) for maintaining [vodka-rdna](https://github.com/VGLALALA/vodka-rdna) and sharing the texture, capture and shader work above.
 
+### RTX 3070 8 GB verification (Windows, driver 621.47, 6C/12T CPU)
+- **VIrage `vodka-gate` (Series S, 180 km/h `fast-drive` + downtown + indoor, clean mod-free binaries, `shader_misses=0`):**
+  - `RayTracing` VRAM peak: **398 to 489 MB** vs 706 to 1,009 MB in v0.7.6 (**-350 to -520 MB**; median 297 to 298 MB vs 379 to 609 MB).
+  - `Bind` VRAM peak: **121 to 122 MB** vs 195 to 199 MB (**-76 MB**). Total `card_mb` peak: **7,642 to 7,780 MB** vs 8,247 to 8,674 MB (**-600+ MB**, eliminating 8 GB spill during fast driving).
+  - `fast-drive` (180 km/h): **25.69 to 25.99 FPS** vs 22.61 to 24.60 FPS, p99 **63.6 to 68.8 ms** vs 89.9 to 105.2 ms (**-33% to -40%**), hitches >=100 ms **0 to 4** vs 25 to 47 (**-95%**).
+  - Opt-in switches (`LARP_CBV_SCRATCH_REUSE`, `LARP_ASYNC_CLOSE`, `LARP_COPY_SLAB_BINS`) each stayed opt-in after A/B screening regressed `fast-drive` p99 (+14.7% to +27.9%) on 6C/12T.
+- **Prologue (`Run-Bench.ps1`, 1080p DLSS Quality, RT HW, no FG):** median **60.00 fps** vs 56.50 fps, 1% low **49.80 fps** vs 43.70 fps (+14.0%), CPU prep **3.40 ms** vs 3.60 ms, peak VRAM **6,655 MB** vs 6,821 MB. CPU-bound 720p Ultra Perf: CPU prep **3.20 ms** vs 3.40 ms, peak VRAM **6,245 MB** vs 6,430 MB.
+- **Separate visual + MP4 video gate (`vodka-gate` + `vodka-rain-gate`, `shader_misses=0`):** Confirmed lit bathroom mirror reflections, clean open-water transmission (`#2585`), razor-sharp highway signs (`#1099`), clean overcast rain reflections, and zero VRAM-full banner during downtown and fast-drive runs.
+
 ## 0.7.6 - Driving texture streaming & freeze fix, promoted-cache hardening, SMT/hybrid audio hardening, Auto Perf Alerts & stability fixes
 
 **Upgrading from v0.7.2, v0.7.3, v0.7.4, or v0.7.5?** Keep your existing shader cache. v0.7.6 preserves **100% of existing CPU VSH5 shader translations and cached PSO blobs** with **zero full shader rebuild**.
