@@ -385,11 +385,26 @@ pub(crate) fn note_heap_scatter_failed() {
 /// Use one switch for graphics scatter, drain scheduling and the gap default.
 pub(crate) fn heap_scatter_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    let on = *ON.get_or_init(|| {
-        !std::env::var("LARP_HEAP_SCATTER")
-            .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
-    });
+    let on = *ON.get_or_init(|| scatter_requested(std::env::var("LARP_HEAP_SCATTER").ok().as_deref()));
     on && !HEAP_SCATTER_FAILED.load(Ordering::Acquire)
+}
+
+fn scatter_requested(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
+}
+
+fn default_gap(scatter: bool) -> u64 {
+    if scatter { 0 } else { COALESCE_GAP }
+}
+
+#[test]
+fn scatter_requires_opt_in_and_disables_default_gap_bridging() {
+    for value in [None, Some("0"), Some("off"), Some("unknown")] {
+        assert!(!scatter_requested(value));
+        assert_eq!(default_gap(scatter_requested(value)), 2048);
+    }
+    assert!(scatter_requested(Some("1")));
+    assert_eq!(default_gap(scatter_requested(Some("1"))), 0);
 }
 
 fn coalesce_gap() -> u64 {
@@ -400,7 +415,7 @@ fn coalesce_gap() -> u64 {
             .and_then(|v| v.trim().parse::<u64>().ok())
     });
     // Scatter entries are cheap. Avoid reading and staging unwritten bytes.
-    explicit.unwrap_or_else(|| if heap_scatter_enabled() { 0 } else { COALESCE_GAP })
+    explicit.unwrap_or_else(|| default_gap(heap_scatter_enabled()))
 }
 
 fn coalesce_on() -> bool {
@@ -1829,7 +1844,7 @@ fn written_sharded(address: usize, end: usize, start: usize, stop: usize, event:
                 let (a, b) = pieces[i];
                 let byte_len = b - a;
                 // Fast path: snapshot small writes directly into this shard's
-                // cached-RAM scratch buffer under its uncontended lock — zero
+                // cached-RAM scratch buffer under its uncontended lock, zero
                 // write-combined stalls, zero `writers_done` waits, and full
                 // cross-shard coalescing at `send()` time.
                 if coalesce && byte_len <= SMALL_MAX && s.scratch.len() + byte_len <= SHARD_SCRATCH_CAP {

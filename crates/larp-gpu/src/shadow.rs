@@ -70,6 +70,18 @@ pub(crate) mod cold_skip;
 
 use crate::watch::PAGE;
 
+// Publish before handing the first fed alias to any command-list recorder.
+// A loose window's element grid does not alias the fed heap.
+static FED_ELEMENT_ALIASES: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn note_fed_element_alias() {
+    FED_ELEMENT_ALIASES.store(true, Ordering::Release);
+}
+
+pub(crate) fn fed_heap_has_element_aliases() -> bool {
+    FED_ELEMENT_ALIASES.load(Ordering::Acquire)
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     pub(crate) buffer: ID3D12Resource,
@@ -2695,6 +2707,9 @@ impl Shadow {
             bytes >> 20,
             lines.bytes >> 20
         );
+        if self.fed {
+            note_fed_element_alias();
+        }
         made.push((k, buffer.clone()));
         Some((buffer, offset - from, bytes))
     }
@@ -3774,7 +3789,7 @@ impl Shadow {
         bytes
     }
 
-    /// Copies title memory `[from, to)`, cut to the buffer, into the copy —
+    /// Copies title memory `[from, to)`, cut to the buffer, into the copy,
     /// never the sub-ranges a taken buffer holds (issue #266): the title no
     /// longer keeps the GPU's bytes there, so copying them would put stale
     /// bytes over the copy (and `card_changed` would then send them up).
