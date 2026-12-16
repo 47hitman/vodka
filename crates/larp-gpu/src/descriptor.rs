@@ -190,7 +190,10 @@ pub(crate) fn unmake_reset_views(keys: &std::collections::HashSet<u64>) -> u32 {
         .filter_map(|(start, heap)| Some((*start, heap.upgrade()?)))
         .collect();
     let step = u64::from(increment(VIEWS_KIND).expect("view descriptor size"));
-    heaps.into_iter().map(|(start, heap)| heap.unmake_reset_views(start, step, keys)).sum()
+    let mut retry = std::collections::HashSet::new();
+    let cleared = heaps.into_iter().map(|(start, heap)| heap.unmake_reset_views(start, step, keys, &mut retry)).sum();
+    crate::poolheap::retry_views(retry);
+    cleared
 }
 
 impl ShaderHeaps {
@@ -2378,7 +2381,10 @@ mod placed_view_tests {
         assert_eq!(index, reused);
         assert_ne!(generation, next);
         assert!(views.pool_view_keys(resource).is_empty());
-        assert_eq!(views.pool_view_keys(300), [u64::from(next) << 32 | u64::from(index)]);
+        let new = u64::from(next) << 32 | u64::from(index);
+        assert_eq!(views.pool_view_keys(300), [new]);
+        assert_ne!(old, new);
+        assert!(views.pool_view_keys(counter).is_empty());
     }
 
     #[test]

@@ -899,6 +899,8 @@ fn sweep() {
     crate::pipeline::save_lists_soon();
     crate::drivercache::start();
     crate::shadow::let_go_idle();
+    crate::rt::trim_live_tables();
+    crate::poolheap::trim_layouts();
     crate::heaps::trim_idle_card_spare();
     crate::ownedslab::sweep();
     trim_idle_bind_spares();
@@ -1352,6 +1354,13 @@ pub(crate) fn submitting_now() -> String {
     )
 }
 
+/// Fault reporting may run inside submission or on the thread that owns
+/// the lock. Take only owned data and never wait for a writer or poison.
+fn try_snapshot<T, U>(lock: &Mutex<T>, copy: impl FnOnce(&T) -> U) -> Option<U> {
+    let guard = lock.try_lock().ok()?;
+    Some(copy(&guard))
+}
+
 /// What was going on when the host device went: whether a submission was
 /// on the card, the pipeline creations running,
 /// and the trail.
@@ -1384,7 +1393,10 @@ pub(crate) fn removal_context() -> String {
         STARTED.load(Ordering::Relaxed),
         FINISHED.load(Ordering::Relaxed),
     );
-    let trail = TRAIL.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(trail) = try_snapshot(&TRAIL, Clone::clone) else {
+        text.push_str("; object trail unavailable");
+        return text;
+    };
     let _ = write!(text, "; the last {} things done, newest last:", trail.len());
     for (at, thread, what) in trail.iter() {
         let _ = write!(text, "\n  {:.1} ms before, thread {thread}: {what}", ms(*at));
@@ -1403,17 +1415,12 @@ pub(crate) fn log_removal_context() {
         return;
     }
     tracing::error!("device removal: {}", removal_context());
-    let line = match LINE.try_lock() {
-        Ok(line) => line,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            tracing::error!("device removal: the line of flights sent ahead was held by another thread; its flights are not said");
-            return;
-        }
+    let Some(flights) = line_snapshot(0) else {
+        tracing::error!("device removal: line of flights unavailable");
+        return;
     };
-    let flights = flights_of(&line);
     if !flights.is_empty() {
-        say_flights(&flights, "in the line at the removal", 0, true);
+        say_flights(&flights, "in the line at the removal", true);
     }
 }
 
@@ -1941,15 +1948,43 @@ pub(crate) fn frame_thread() {
 /// the debug layer's first error, if any (`LARP_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).
 pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
-    let mut text = what.to_string();
-    let mut removed = false;
-    if let Some(host) = host() {
-        // SAFETY: a plain query.
-        if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
-            removed = true;
-            text.push_str(&format!("; device removed: {e}"));
-            log_removal_context();
+    let host = host();
+    // SAFETY: a plain query.
+    let reason = host.and_then(|h| unsafe { h.device.GetDeviceRemovedReason() }.err());
+    finish_failure(host, failure_details(what.to_string(), reason, String::new))
+}
+
+fn failure_details(
+    mut text: String, reason: Option<impl std::fmt::Display>, context: impl FnOnce() -> String,
+) -> (String, bool) {
+    let Some(reason) = reason else { return (text, false) };
+    text.push_str(&format!("; device removed: {reason}"));
+    text.push_str(&context());
+    (text, true)
+}
+
+/// Query the device only on a failed signal. Keep the original runs alive
+/// for DRED even though the submission scratch vectors have been reused.
+fn signal_result<T, E: std::fmt::Display, D: std::fmt::Display>(
+    result: Result<T, E>,
+    status: impl FnOnce() -> Option<D>,
+    context: impl FnOnce() -> String,
+    fatal: impl FnOnce((String, bool)) -> T,
+) -> T {
+    match result {
+        Ok(sent) => sent,
+        Err(e) => {
+            let text = format!("a submission sent ahead could not be followed by a signal ({e})");
+            fatal(failure_details(text, status(), context))
         }
+    }
+}
+
+fn finish_failure(host: Option<&Host>, (mut text, removed): (String, bool)) -> ! {
+    if removed {
+        log_removal_context();
+    }
+    if let Some(host) = host {
         match host.log_messages() {
             Some(first) => text.push_str(&format!("; debug layer: {first}")),
             None if host.messages.is_none() => text.push_str(
@@ -11110,7 +11145,7 @@ impl Host {
                     // not known here, so all are named. (With the fault
                     // report on, fences stay blocked and the wait for the
                     // first unfinished flight names it, [`wait_card`].)
-                    say_flights(&flights, "landing at the removal", 3, true);
+                    say_flights(&flight_snapshot(&flights, 3), "landing at the removal", true);
                     let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
                     fail(format_args!(
                         "host GPU device removed after {} submissions sent ahead of {} lists{}{}",
@@ -12572,10 +12607,13 @@ impl Host {
             ends.clear();
             SUBMIT_ENDS.set(ends);
             crate::submitzones::to(crate::submitzones::Place::After);
-            let (marks, fence) = match signalled {
-                Ok(sent) => sent,
-                Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
-            };
+            let (marks, fence) = signal_result(
+                signalled,
+                // SAFETY: a plain query on the device that submitted these runs.
+                || unsafe { self.device.GetDeviceRemovedReason() }.err(),
+                || format!("{}{}", self.removal_data(runs), last_notes(runs)),
+                |details| finish_failure(Some(self), details),
+            );
             if let Some(ref mut prelude) = prelude_sends {
                 prelude.finish(self);
             }
@@ -12777,8 +12815,8 @@ impl Host {
             // Flights sent ahead were settled before this submission was
             // sent: the card stood in one of these lists.
             for (n, run) in runs.iter().enumerate() {
-                let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines:?}", runs.len());
+                let pipelines = describe_pipelines(try_snapshot(&run.pipelines, Clone::clone).as_deref());
+                tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines}", runs.len());
             }
             fail(format_args!(
                 "host GPU device removed after a submission of {} lists{}{}",
@@ -12863,7 +12901,7 @@ impl Host {
     fn removal_data(&self, runs: &[&HostList]) -> String {
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             // vkd3d-proton has only the settings, as stubs: no data.
-            return if dred_hw_on() { "; no device-removed data from this D3D12".to_owned() } else { DRED_OFF.to_owned() };
+            return missing_dred(dred_hw_on()).to_owned();
         };
         let mut text = String::new();
         let mut fault_va = None;
@@ -12918,68 +12956,7 @@ impl Host {
                     return text;
                 }
             };
-            // Every list's progress (commands done of those recorded), in
-            // the runtime's order, by its place in `runs`.
-            let mut progress = Vec::new();
-            let mut stopped = 0;
-            let mut node = crumbs.pHeadAutoBreadcrumbNode;
-            while let Some(p) = node.as_ref() {
-                let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
-                let ours = p.pCommandList.as_ref().map(|l| l.as_raw());
-                let index = runs.iter().position(|r| Some(r.list.as_raw()) == ours);
-                let list = index.map_or_else(|| "another list".to_owned(), |i| format!("list {i}"));
-                progress.push(format!("{list} {done}/{}", p.BreadcrumbCount));
-                stopped += usize::from(done < p.BreadcrumbCount);
-                node = p.pNext;
-            }
-            if progress.is_empty() {
-                text.push_str(
-                    "; DRED returned no command lists. The failing operation is unknown.",
-                );
-            } else {
-                text.push_str(&format!("; breadcrumbs (commands done/recorded): {}", progress.join(", ")));
-                if stopped == 0 {
-                    text.push_str(
-                        "; every reported command list had finished. The failing operation is unknown.",
-                    );
-                }
-            }
-            let mut plain = crumbs.pHeadAutoBreadcrumbNode;
-            while let Some(p) = plain.as_ref() {
-                let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
-                if done < p.BreadcrumbCount && !p.pCommandHistory.is_null() {
-                    let history =
-                        std::slice::from_raw_parts(p.pCommandHistory, p.BreadcrumbCount as usize);
-                    text.push_str(&format!(
-                        "; a list stopped at command {done} of {} ({})",
-                        p.BreadcrumbCount,
-                        op_text(history[done as usize])
-                    ));
-                    let list = p.pCommandList.as_ref().map(|l| l.as_raw());
-                    let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
-                    // The k-th marker command is the k-th note.
-                    let markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
-                        let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
-                        history
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, op)| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
-                            .zip(notes.iter())
-                            .map(|((at, _), (note, range))| {
-                                let place = fault_va.zip(*range).map(|(va, r)| fault_in(va, r));
-                                (at as u32, format!("{note}{}", place.unwrap_or_default()))
-                            })
-                            .collect()
-                    });
-                    if done > 0 {
-                        text.push_str(&in_flight(history, &markers, done as usize));
-                    } else if let Some(r) = run {
-                        let pipelines = r.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-                        text.push_str(&format!(", its pipelines {pipelines:?}"));
-                    }
-                }
-                plain = p.pNext;
-            }
+            append_breadcrumbs(&mut text, crumbs.pHeadAutoBreadcrumbNode, runs, fault_va);
         }
         text
     }
@@ -15773,15 +15750,56 @@ fn flights_of(line: &Line) -> Vec<&Flight> {
         .collect()
 }
 
-/// Says `flights` (oldest first, the order they land in; each host queue
-/// runs its own in that order): their numbers, then each one's lists in
-/// the order they run, each with its
-/// pipelines (the title's programs it binds, and of the layer's own passes
-/// the host ray-tracing builds and position copies) and, for the
-/// first `noted` flights in a diagnostics build, the commands it noted
-/// (`LARP_D3D12_DRED`). `what` heads every line; `error` says them as
-/// errors, else as warnings.
-fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
+struct FlightReport {
+    number: u64,
+    queue: usize,
+    fence: u64,
+    total: usize,
+    lists: Vec<ListReport>,
+}
+
+struct ListReport {
+    index: usize,
+    order: usize,
+    pipelines: Option<Vec<std::sync::Arc<str>>>,
+    #[cfg(feature = "diagnostics")]
+    notes: Option<(usize, Vec<String>)>,
+}
+
+fn describe_pipelines(pipelines: Option<&[std::sync::Arc<str>]>) -> String {
+    pipelines.map_or_else(|| "unavailable".into(), |p| format!("{p:?}"))
+}
+
+fn line_snapshot(noted: usize) -> Option<Vec<FlightReport>> {
+    try_snapshot(&LINE, |line| flight_snapshot(&flights_of(line), noted))
+}
+
+/// The line pins detached lists only while locked. Take owned metadata
+/// using nested try-locks, then release the line before formatting or logging.
+fn flight_snapshot(flights: &[&Flight], noted: usize) -> Vec<FlightReport> {
+    let mut reports = Vec::with_capacity(flights.len());
+    for (i, f) in flights.iter().enumerate() {
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = (i, noted);
+        let mut lists = Vec::with_capacity(f.order.len());
+        for (order, &index) in f.order.iter().enumerate() {
+            let Some(list) = f.lists.get(index).map(crate::list::Detached::host) else { continue };
+            lists.push(ListReport {
+                index, order,
+                pipelines: try_snapshot(&list.pipelines, Clone::clone),
+                #[cfg(feature = "diagnostics")]
+                notes: try_snapshot(&list.notes, |notes| {
+                    let take = if i < noted { 400 } else { 0 };
+                    (notes.len(), notes.iter().take(take).map(|n| n.0.clone()).collect())
+                }),
+            });
+        }
+        reports.push(FlightReport { number: f.number, queue: f.queue, fence: f.fence, total: f.order.len(), lists });
+    }
+    reports
+}
+
+fn say_flights(flights: &[FlightReport], what: &str, error: bool) {
     macro_rules! say {
         ($($t:tt)*) => {
             if error { tracing::error!($($t)*) } else { tracing::warn!($($t)*) }
@@ -15789,30 +15807,22 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
     }
     let numbers: Vec<u64> = flights.iter().map(|f| f.number).collect();
     say!("{what}: {} flights, oldest first (the order they land in): submissions {numbers:?}", flights.len());
-    for (i, f) in flights.iter().enumerate() {
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = (i, noted);
-        for (k, &n) in f.order.iter().enumerate() {
-            let Some(list) = f.lists.get(n).map(crate::list::Detached::host) else { continue };
-            let pipelines = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for f in flights {
+        for list in &f.lists {
+            let n = list.index;
+            let pipelines = describe_pipelines(list.pipelines.as_deref());
             #[cfg(feature = "diagnostics")]
-            let notes = list.notes.lock().unwrap_or_else(|e| e.into_inner());
-            #[cfg(feature = "diagnostics")]
-            let count = format!("{} commands noted, ", notes.len());
+            let count = list.notes.as_ref().map_or_else(|| "notes unavailable, ".into(), |(n, _)| format!("{n} commands noted, "));
             #[cfg(not(feature = "diagnostics"))]
             let count = "";
             say!(
-                "{what}, submission {} ({} queue, fence {}), list {n} ({} of {} as they run): {count}pipelines {pipelines:?}",
-                f.number,
-                crate::queues::name(f.queue),
-                f.fence,
-                k + 1,
-                f.order.len()
+                "{what}, submission {} ({} queue, fence {}), list {n} ({} of {} as they run): {count}pipelines {pipelines}",
+                f.number, crate::queues::name(f.queue), f.fence, list.order + 1, f.total
             );
             #[cfg(feature = "diagnostics")]
-            if i < noted {
-                for note in notes.iter().take(400) {
-                    say!("{what}, submission {}, list {n} command: {}", f.number, note.0.chars().take(6000).collect::<String>());
+            if let Some((_, notes)) = &list.notes {
+                for note in notes {
+                    say!("{what}, submission {}, list {n} command: {}", f.number, note.chars().take(6000).collect::<String>());
                 }
             }
         }
@@ -15826,16 +15836,15 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
 /// when a wait for the card does not end ([`wait_card`]).
 #[cfg(feature = "diagnostics")]
 fn unfinished_flights() {
-    let Ok(line) = LINE.try_lock() else {
-        tracing::warn!("unfinished: the line of flights is locked");
+    let Some(flights) = line_snapshot(1) else {
+        tracing::warn!("unfinished: line of flights unavailable");
         return;
     };
-    let flights = flights_of(&line);
     if flights.is_empty() {
         tracing::warn!("unfinished: no flight in the line");
         return;
     }
-    say_flights(&flights, "unfinished", 1, false);
+    say_flights(&flights, "unfinished", false);
 }
 
 /// Diagnostics: the rest of a wait for the card that already took long, in
@@ -18157,15 +18166,229 @@ impl Host {
     }
 }
 
+#[cfg(test)]
+mod removal_tests {
+    use super::*;
+
+    #[test]
+    fn successful_signal_never_queries_or_reports() {
+        let sent = signal_result(
+            Ok::<_, &str>(42), || -> Option<&str> { panic!("queried") },
+            || panic!("collected"), |_| panic!("failed"),
+        );
+        assert_eq!(sent, 42);
+    }
+
+    #[test]
+    fn failed_signal_queries_once_and_only_collects_for_removal() {
+        for reason in [None, Some("lost")] {
+            let (mut queries, mut collections, mut failures) = (0, 0, 0);
+            let (text, removed) = signal_result(
+                Err("signal error"),
+                || { queries += 1; reason },
+                || { collections += 1; "; page fault; last note".into() },
+                |report| { failures += 1; report },
+            );
+            let prefix = "a submission sent ahead could not be followed by a signal (signal error)";
+            assert_eq!((queries, collections, failures), (1, i32::from(reason.is_some()), 1));
+            assert_eq!(removed, reason.is_some());
+            if removed {
+                assert_eq!(text, format!("{prefix}; device removed: lost; page fault; last note"));
+            } else {
+                assert_eq!(text, prefix);
+            }
+        }
+        let absent = failure_details("unavailable host".into(), None::<&str>, || panic!("collected"));
+        assert_eq!(absent, ("unavailable host".into(), false));
+    }
+
+    #[test]
+    fn busy_and_poisoned_reports_skip_locked_data_and_keep_six_notes() {
+        let notes = Mutex::new((0..9).map(|i| (i.to_string(), None)).collect());
+        let (total, tail) = tail_notes(&notes).unwrap();
+        assert_eq!(total, 9);
+        assert_eq!(tail, ["3", "4", "5", "6", "7", "8"]);
+        let busy = notes.lock().unwrap();
+        assert!(tail_notes(&notes).is_none());
+        drop(busy);
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = notes.lock().unwrap();
+            panic!("poison local notes");
+        });
+        assert!(tail_notes(&notes).is_none());
+        let pipelines = Mutex::new(Vec::<std::sync::Arc<str>>::new());
+        let _busy = pipelines.lock().unwrap();
+        assert_eq!(describe_pipelines(try_snapshot(&pipelines, Clone::clone).as_deref()), "unavailable");
+        let busy_line = LINE.lock().unwrap();
+        assert!(line_snapshot(3).is_none());
+        drop(busy_line);
+        let _busy_trail = TRAIL.lock().unwrap();
+        assert!(removal_context().contains("trail unavailable"));
+    }
+
+    #[test]
+    fn dred_reports_empty_finished_and_named_stopped_lists() {
+        assert_eq!(missing_dred(false), DRED_OFF);
+        assert!(missing_dred(true).contains("no device-removed data"));
+        let mut text = String::new();
+        // SAFETY: an empty chain.
+        unsafe { append_breadcrumbs(&mut text, std::ptr::null(), &[], None) };
+        assert!(text.contains("no command lists"));
+        let history = [D3D12_AUTO_BREADCRUMB_OP_DISPATCH];
+        let mut node = D3D12_AUTO_BREADCRUMB_NODE {
+            pCommandListDebugNameW: w!("  dlss\r\nnr "),
+            pCommandListDebugNameA: c"fallback".as_ptr().cast(),
+            pCommandHistory: history.as_ptr(),
+            BreadcrumbCount: 1,
+            ..Default::default()
+        };
+        let mut report = String::new();
+        // SAFETY: node, names and history live through each call.
+        unsafe {
+            append_breadcrumbs(&mut report, &node, &[], None);
+            assert!(report.contains("dlss nr 0/1"));
+            assert!(report.contains("dlss nr stopped at command 0"));
+            assert_eq!(breadcrumb_label(&node, Some(2)), "list 2");
+            node.pCommandListDebugNameW = w!("\t");
+            assert_eq!(breadcrumb_label(&node, None), "fallback");
+            node.pCommandListDebugNameA = std::ptr::null();
+            assert_eq!(breadcrumb_label(&node, None), "another list");
+            let long = [b'a'; 128];
+            node.pCommandListDebugNameA = long.as_ptr();
+            assert_eq!(breadcrumb_label(&node, None).len(), 128);
+            let done = 1;
+            node.pLastBreadcrumbValue = &done;
+            report.clear();
+            append_breadcrumbs(&mut report, &node, &[], None);
+            assert!(report.contains("every reported command list had finished"));
+        }
+    }
+}
+
+fn missing_dred(enabled: bool) -> &'static str {
+    if enabled { "; no device-removed data from this D3D12" } else { DRED_OFF }
+}
+
+/// SAFETY: a non-null name must be a DRED string valid through its
+/// terminator or the bounded prefix read here, whichever comes first.
+unsafe fn dred_name<T: Copy + Default + PartialEq>(name: *const T, decode: impl FnOnce(&[T]) -> String) -> Option<String> {
+    if name.is_null() {
+        return None;
+    }
+    let mut units = [T::default(); 128];
+    let mut len = 0;
+    for unit in &mut units {
+        // SAFETY: stop on the first terminator, within the runtime's name.
+        *unit = unsafe { *name.add(len) };
+        if *unit == T::default() {
+            break;
+        }
+        len += 1;
+    }
+    let clean = decode(&units[..len])
+        .split(|c: char| c.is_control() || c.is_whitespace() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!clean.is_empty()).then_some(clean)
+}
+
+/// SAFETY: the node's names are valid DRED strings. The command-list
+/// pointer itself can be retired and is used only for identity comparison.
+unsafe fn breadcrumb_label(p: &D3D12_AUTO_BREADCRUMB_NODE, index: Option<usize>) -> String {
+    if let Some(i) = index {
+        return format!("list {i}");
+    }
+    // SAFETY: both names come from this runtime-owned node.
+    let name = unsafe {
+        dred_name(p.pCommandListDebugNameW.0, String::from_utf16_lossy)
+            .or_else(|| dred_name(p.pCommandListDebugNameA, |v| String::from_utf8_lossy(v).into_owned()))
+    };
+    name.unwrap_or_else(|| "another list".into())
+}
+
+/// SAFETY: nodes, names, counts and command histories belong to the live
+/// DRED device. Only lists supplied by the caller can provide host metadata.
+unsafe fn append_breadcrumbs(
+    text: &mut String, mut node: *const D3D12_AUTO_BREADCRUMB_NODE, runs: &[&HostList], fault_va: Option<u64>,
+) {
+    let mut progress = Vec::new();
+    let mut stopped = String::new();
+    let mut unfinished = false;
+    // SAFETY: the runtime owns this chain for the lifetime of the query.
+    while let Some(p) = unsafe { node.as_ref() } {
+        node = p.pNext;
+        // SAFETY: the counter and names are part of this node's output.
+        let done = unsafe { p.pLastBreadcrumbValue.as_ref() }.copied().unwrap_or(0);
+        let ptr = p.pCommandList.as_ref().map(|l| l.as_raw());
+        let index = runs.iter().position(|r| Some(r.list.as_raw()) == ptr);
+        // SAFETY: the node belongs to this DRED output.
+        let list = unsafe { breadcrumb_label(p, index) };
+        progress.push(format!("{list} {done}/{}", p.BreadcrumbCount));
+        if done >= p.BreadcrumbCount {
+            continue;
+        }
+        unfinished = true;
+        if p.pCommandHistory.is_null() {
+            continue;
+        }
+        // SAFETY: the history contains BreadcrumbCount operations, done is in bounds.
+        let history = unsafe { std::slice::from_raw_parts(p.pCommandHistory, p.BreadcrumbCount as usize) };
+        stopped.push_str(&format!(
+            "; {list} stopped at command {done} of {} ({})", p.BreadcrumbCount, op_text(history[done as usize])
+        ));
+        let run = index.map(|i| runs[i]);
+        if done == 0 {
+            if let Some(r) = run {
+                let pipelines = describe_pipelines(try_snapshot(&r.pipelines, Clone::clone).as_deref());
+                stopped.push_str(&format!(", its pipelines {pipelines}"));
+            }
+            continue;
+        }
+        // The k-th marker command is the k-th note.
+        let notes = run.and_then(|r| try_snapshot(&r.notes, Clone::clone));
+        if run.is_some() && notes.is_none() {
+            stopped.push_str(", notes unavailable");
+        }
+        let markers: Vec<_> = history.iter().enumerate()
+            .filter(|(_, op)| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
+            .zip(notes.into_iter().flatten())
+            .map(|((at, _), (note, range))| {
+                let place = fault_va.zip(range).map(|(va, r)| fault_in(va, r));
+                (at as u32, format!("{note}{}", place.unwrap_or_default()))
+            })
+            .collect();
+        stopped.push_str(&in_flight(history, &markers, done as usize));
+    }
+    if progress.is_empty() {
+        text.push_str("; DRED returned no command lists. The failing operation is unknown.");
+    } else {
+        text.push_str(&format!("; breadcrumbs (commands done/recorded): {}", progress.join(", ")));
+        if !unfinished {
+            text.push_str("; every reported command list had finished. The failing operation is unknown.");
+        }
+        text.push_str(&stopped);
+    }
+}
+
+fn tail_notes(notes: &Mutex<Vec<Note>>) -> Option<(usize, Vec<String>)> {
+    try_snapshot(notes, |notes| {
+        (notes.len(), notes.iter().rev().take(6).rev().map(|n| n.0.clone()).collect())
+    })
+}
+
 /// For adapters without device-removed data (the software one): the last
 /// commands each list of the failed submission noted (with
 /// `LARP_D3D12_DRED`).
 fn last_notes(runs: &[&HostList]) -> String {
     let mut text = String::new();
     for (i, r) in runs.iter().enumerate() {
-        let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
-        for (n, _) in notes.iter().rev().take(6).rev() {
-            text.push_str(&format!("; list {i} of {}, of its {}: {n}", runs.len(), notes.len()));
+        let Some((total, notes)) = tail_notes(&r.notes) else {
+            text.push_str(&format!("; list {i} notes unavailable"));
+            continue;
+        };
+        for n in notes {
+            text.push_str(&format!("; list {i} of {}, of its {total}: {n}", runs.len()));
         }
     }
     text

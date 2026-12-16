@@ -1631,6 +1631,24 @@ mod generation_tests {
 /// named in it ([`released`]); a block released, the structures in it ([`freed`]).
 static MAP: std::sync::RwLock<Option<Structures>> = std::sync::RwLock::new(None);
 
+/// Exact submitted membership under MAP. Pending writes and active claims
+/// temporarily block copies without changing membership. Never sample the
+/// mapped result until the writer has released its claim.
+static UNCOMPACTED: AtomicU64 = AtomicU64::new(0);
+
+fn uncompacted(g: &Generation) -> bool {
+    !g.top && !g.updatable && g.compactable && g.lease.as_ref().is_some_and(|l| !l.title)
+        && if g.refitted { g.updated.is_some() } else { g.compacted.is_some() }
+}
+
+fn change_uncompacted(old: Option<&Generation>, new: Option<&Generation>) {
+    match (old.is_some_and(uncompacted), new.is_some_and(uncompacted)) {
+        (false, true) => { UNCOMPACTED.fetch_add(1, Ordering::Relaxed); }
+        (true, false) => { UNCOMPACTED.fetch_sub(1, Ordering::Relaxed); }
+        _ => {}
+    }
+}
+
 /// The last answer of each post-build slot of the title's staging buffer (its
 /// address): the layer buffer holding the compacted size and where in its mapping. The title
 /// numbers the slots from 0 in every build call, so at most its per-call limit of them exist.
@@ -1698,6 +1716,7 @@ struct Displaced {
 
 fn gone(m: &mut Structures, at: u64) -> Option<Displaced> {
     let versions = m.remove(&at)?;
+    change_uncompacted(versions.submitted.as_deref(), None);
     if versions.readers().any(|g| !g.top) {
         BOTTOMS.fetch_add(1, Ordering::Release);
     }
@@ -1799,6 +1818,7 @@ impl Recordings {
                 let changed = s.submitted.as_ref().and_then(|p| bottom(p)) != bottom(g)
                     || s.pending.iter().any(|p| p.allocation < g.allocation && bottom(p) != bottom(g));
                 let Some((submission, previous)) = s.submit(g, replay) else { continue };
+                change_uncompacted(previous.as_deref(), Some(g));
                 if previous.as_ref().is_some_and(|p| p.top && p.allocation != g.allocation) {
                     unshow(*dest, &mut shown);
                 }
@@ -1980,7 +2000,7 @@ const LIVE_SCOPED: usize = 4;
 
 /// The [`Live`]s made at one count of [`BOTTOMS`]: the one every list may
 /// use, and those scoped to one list ([`Live::list`]). Entries of an older
-/// count are let go of when one of a newer count is kept.
+/// count leave the cache on replacement or in [`trim_live_tables`].
 struct LiveCache<T> {
     at: u64,
     shared: Option<Arc<T>>,
@@ -2038,6 +2058,37 @@ impl<T> LiveCache<T> {
 
 /// The [`Live`]s made last and the count of [`BOTTOMS`] they were made at.
 static LIVE: std::sync::RwLock<LiveCache<Live>> = std::sync::RwLock::new(LiveCache::new());
+
+/// A change of bottom levels can be followed by a long gap with no top-level
+/// builds. No list can reuse the old tables then, but the cache still holds
+/// their position ranges, slab leases and sparse spans. Retire them only if
+/// already obsolete at the previous sweep, letting normal rebuilds evict them.
+fn take_stale_tables<T>(
+    cache: &std::sync::RwLock<LiveCache<T>>,
+    current: u64,
+    previous: &AtomicU64,
+) -> Option<LiveCache<T>> {
+    let cutoff = previous.swap(current, Ordering::Relaxed).min(current);
+    // Skip a busy cache. In particular a rebuild can be uploading a table.
+    let mut kept = cache.try_write().ok()?;
+    if kept.at >= cutoff || (kept.shared.is_none() && kept.scoped.iter().all(Option::is_none)) {
+        return None;
+    }
+    let empty = LiveCache {
+        at: current,
+        ..LiveCache::new()
+    };
+    Some(std::mem::replace(&mut *kept, empty))
+}
+
+/// Once per host sweep. Retire outside the cache lock. Recordings and
+/// standing top levels keep their own references to the resources they use.
+pub(crate) fn trim_live_tables() {
+    static PREVIOUS: AtomicU64 = AtomicU64::new(0);
+    if let Some(old) = take_stale_tables(&LIVE, BOTTOMS.load(Ordering::Acquire), &PREVIOUS) {
+        crate::host::retire(old);
+    }
+}
 
 /// The bottom levels alive now ([`Live`]): one made while no bottom level changed since that
 /// `list` may use, else made here (the map is locked for the reading of its entries only).
@@ -3669,14 +3720,21 @@ fn rehydrate_flags(flags: u32, top: bool, enabled: bool) -> u32 {
     if enabled && !top && flags & ALLOW_UPDATE == 0 { flags | ALLOW_COMPACTION } else { flags }
 }
 
+fn can_reuse_slab(
+    reuse_slab: bool, source_top: Option<bool>, top: bool, updating: bool,
+    lease_title: bool, rehydrate: bool, len: u64, required: u64,
+) -> bool {
+    reuse_slab && source_top == Some(top) && (updating || (lease_title != rehydrate && len >= required))
+}
+
 fn worthwhile(size: u64, len: u64) -> bool {
-    size != 0 && size <= len - len.div_ceil(10)
+    size != 0 && size.checked_next_multiple_of(256).is_some_and(|n| n <= len - len.div_ceil(10))
 }
 
 fn candidate<'a>(v: &'a Versions, active: Option<&CopyAccess>) -> Option<(&'a Arc<Lease>, u64)> {
     let g = v.standing()?;
     let lease = g.lease.as_ref()?;
-    if lease.title || g.top || g.updatable || !g.compactable || active.is_some_and(|a| !a.can_compact()) {
+    if !uncompacted(g) || active.is_some_and(|a| !a.can_compact()) {
         return None;
     }
     let size = g.compacted_size()?;
@@ -3738,6 +3796,7 @@ impl Drop for Landed {
                     updated: None,
                 };
                 let old = v.land(c.from_build, data).expect("same standing build under MAP");
+                change_uncompacted(Some(&old), v.submitted.as_deref());
                 from += old.size;
                 to += c.size;
                 replaced.push(old);
@@ -3766,6 +3825,12 @@ fn default_compact_most(figures: Option<crate::cardmem::Figures>) -> usize {
     if figures.is_some_and(|f| f.budget != 0 && f.used > f.target()) { 256 } else { 64 }
 }
 
+/// Test the count under the same read guard used by the walk or claim.
+fn compaction_map() -> Option<std::sync::RwLockReadGuard<'static, Option<Structures>>> {
+    let guard = map_read();
+    (UNCOMPACTED.load(Ordering::Relaxed) != 0).then_some(guard)
+}
+
 /// Bound the walk as well as the copy count. Continue after the last name
 /// inspected so a large stable map or a failing allocation cannot starve
 /// later entries. Only integer identities escape this first inspection.
@@ -3775,7 +3840,7 @@ fn candidates(most: usize) -> Vec<(u64, u64, u64)> {
     if most == 0 {
         return found;
     }
-    let guard = map();
+    let Some(guard) = compaction_map() else { return found };
     let Some(m) = guard.as_ref() else { return found };
     let active = COPY_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
     let start = NEXT.load(Ordering::Relaxed);
@@ -3798,7 +3863,10 @@ fn claim_compactions(
     taken: &[(u64, u64, u64, Arc<Lease>)],
 ) -> Vec<Arc<Compaction>> {
     let mut copies = Vec::with_capacity(taken.len());
-    let guard = map();
+    if taken.is_empty() {
+        return copies;
+    }
+    let Some(guard) = compaction_map() else { return copies };
     let Some(m) = guard.as_ref() else { return copies };
     let mut active = COPY_ACCESS.lock().unwrap_or_else(|e| e.into_inner());
     for &(name, from_build, size, ref new) in taken {
@@ -5416,8 +5484,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 }
                 Placement::Slab => {
                     let reuse = old_lease.filter(|l| {
-                        job.reuse_slab && source.is_some_and(|s| s.0 == job.top)
-                            && (updating || (l.title != rehydrate && l.len >= info.ResultDataMaxSizeInBytes))
+                        can_reuse_slab(
+                            job.reuse_slab, source.map(|s| s.0), job.top, updating,
+                            l.title, rehydrate, l.len, info.ResultDataMaxSizeInBytes,
+                        )
                     });
                     if reuse.is_some() {
                         C[C_IN_PLACE].fetch_add(1, Ordering::Relaxed);
@@ -8334,7 +8404,9 @@ mod prebuilt_tests {
         let mut writer = ListAccess::new(5);
         let mut copy = ListAccess::new(6);
         assert!(copy.compact(&mut COPY_ACCESS.lock().unwrap(), name));
-        assert_eq!(writer.claim_build(&mut COPY_ACCESS.lock().unwrap(), name), Some(false));
+        let reuse = writer.claim_build(&mut COPY_ACCESS.lock().unwrap(), name).unwrap();
+        assert!(!reuse);
+        assert!(!can_reuse_slab(reuse, Some(false), false, true, false, true, 1024, 512));
         drop(writer);
         assert_eq!(COPY_ACCESS.lock().unwrap()[&name].compacting, 1);
         drop(copy);
@@ -8401,10 +8473,28 @@ mod prebuilt_tests {
 
     #[test]
     fn a_size_above_ninety_percent_is_not_worth_a_copy() {
-        assert!(worthwhile(900, 1000));
-        assert!(!worthwhile(901, 1000));
-        assert!(worthwhile(921, 1024));
-        assert!(!worthwhile(922, 1024));
+        assert!(!worthwhile(900, 1000));
+        assert!(worthwhile(768, 1024));
+        assert!(!worthwhile(769, 1024));
+        assert!(worthwhile(2304, 2560));
+        assert!(!worthwhile(2305, 2560));
+        assert!(!worthwhile(u64::MAX, u64::MAX));
+    }
+
+    #[test]
+    fn slab_reuse_requires_a_writer_claim_and_a_matching_level_even_for_refits() {
+        for bits in 0..64 {
+            let [allowed, top, updating, title, rehydrate, fits] = [1, 2, 4, 8, 16, 32].map(|b| bits & b != 0);
+            for source in [None, Some(false), Some(true)] {
+                let expected = match source {
+                    Some(level) if allowed && level == top => updating || (title != rehydrate && fits),
+                    _ => false,
+                };
+                let len = if fits { 512 } else { 256 };
+                assert_eq!(can_reuse_slab(allowed, source, top, updating, title, rehydrate, len, 512),
+                    expected, "bits {bits}, source {source:?}");
+            }
+        }
     }
 
     fn with_slabs(test: impl FnOnce(&ID3D12Device)) {
@@ -8484,6 +8574,59 @@ mod prebuilt_tests {
         });
     }
 
+    fn check_scan() -> u64 {
+        let guard = map_read();
+        let scan = guard.iter().flat_map(|m| m.values())
+            .filter(|v| v.submitted.as_deref().is_some_and(uncompacted)).count() as u64;
+        assert_eq!(UNCOMPACTED.load(Ordering::Relaxed), scan);
+        scan
+    }
+
+    fn check_count(expected: u64) {
+        assert_eq!(check_scan(), expected);
+    }
+
+    #[test]
+    fn count_follows_submissions_including_replay_but_not_pending_writes() {
+        with_slabs(|device| {
+            let old = lease(device, 1024, false);
+            let record = |data| {
+                let mut batch = Recordings::default();
+                batch.put(map().get_or_insert_with(BTreeMap::new), NAME, 31, data);
+                batch
+            };
+            let first = record(source(old.clone()));
+            check_count(0);
+            assert!(compaction_map().is_none(), "skip the walk before COPY_ACCESS");
+            assert!(candidates(64).is_empty());
+            first.submit();
+            check_count(1);
+            assert!(compaction_map().is_some());
+            assert!(candidates(64).iter().any(|c| c.0 == NAME));
+            let mut no_query = source(old.clone());
+            no_query.compacted = None;
+            let pending = record(no_query);
+            check_count(1);
+            assert!(!candidates(64).iter().any(|c| c.0 == NAME));
+            drop(pending);
+            check_count(1);
+            let mut replacement = source(old);
+            replacement.compactable = false;
+            let same_allocation = record(replacement);
+            same_allocation.submit();
+            check_count(0);
+            first.submit();
+            check_count(1);
+            let newer = record(source(lease(device, 1024, true)));
+            newer.submit();
+            first.submit();
+            check_count(0);
+            let removed = gone(map().as_mut().unwrap(), NAME);
+            drop(removed);
+            check_count(0);
+        });
+    }
+
     fn with_copy(test: impl FnOnce(ListAccess, Vec<Arc<Compaction>>)) {
         with_slabs(|device| {
             let mut s = source(lease(device, 1024, false));
@@ -8494,7 +8637,13 @@ mod prebuilt_tests {
             v.submit(&g, false).unwrap();
             let build = g.build;
             drop(g);
-            assert!(map().get_or_insert_with(BTreeMap::new).insert(NAME, v).is_none());
+            {
+                let mut guard = map();
+                let m = guard.get_or_insert_with(BTreeMap::new);
+                assert!(m.insert(NAME, v).is_none());
+                change_uncompacted(None, m[&NAME].submitted.as_deref());
+            }
+            check_count(1);
             let mut access = ListAccess::new(2);
             let new = lease(device, 512, false);
             assert!(candidates(64).contains(&(NAME, build, 512)));
@@ -8503,9 +8652,12 @@ mod prebuilt_tests {
             let copies = claim_compactions(&mut access, &[(NAME, build, 512, new)]);
             assert_eq!(copies.len(), 1);
             assert_eq!(current(NAME).unwrap().gpu, copies[0].old.gpu);
+            check_count(1);
             test(access, copies);
+            check_scan();
             let removed = map().as_mut().and_then(|m| gone(m, NAME));
             drop(removed);
+            check_count(0);
             assert!(!COPY_ACCESS.lock().unwrap().contains_key(&NAME));
         });
     }
@@ -8553,6 +8705,27 @@ mod prebuilt_tests {
             let from = copies[0].from_build;
             drop(Landed(copies));
             assert_eq!(current(NAME).unwrap().build, from);
+        });
+    }
+
+    #[test]
+    fn a_recording_holds_the_old_slab_through_stale_table_retirement() {
+        with_copy(|_access, copies| {
+            let cache = RwLock::new(LiveCache::new());
+            let recording = live_with(3, &cache, |_, _| None).holds.clone();
+            let old = Arc::downgrade(&copies[0].old);
+            drop(Landed(copies));
+            check_count(0);
+            let current = BOTTOMS.load(Ordering::Acquire);
+            let previous = AtomicU64::new(0);
+            assert!(take_stale_tables(&cache, current, &previous).is_none());
+            let retired = take_stale_tables(&cache, current, &previous).unwrap();
+            crate::host::retire(retired);
+            assert!(old.upgrade().is_some());
+            let before = memory().leased;
+            drop(recording);
+            assert!(old.upgrade().is_none());
+            assert_eq!(before - memory().leased, 1024);
         });
     }
 
@@ -8687,6 +8860,66 @@ mod cpu_overhaul_tests {
         assert!(c.put(5, Some(1), stale).is_empty());
         assert!(c.get(5, 1).is_none());
         assert_eq!(c.get(6, 1).as_deref(), Some(&60));
+    }
+
+    #[test]
+    fn stale_tables_retire_together_without_releasing_recorded_owners() {
+        let cache = std::sync::RwLock::new(LiveCache::new());
+        let previous = std::sync::atomic::AtomicU64::new(0);
+        let sweep = |current| super::take_stale_tables(&cache, current, &previous);
+        let tables: Vec<_> = (0..super::LIVE_SCOPED as u64)
+            .map(|id| {
+                let table = Arc::new(id);
+                let weak = Arc::downgrade(&table);
+                cache.write().unwrap().put(5, Some(id), table);
+                weak
+            })
+            .collect();
+        let recording = cache.read().unwrap().get(5, 0).unwrap();
+        let shared = Arc::new(99);
+        let weak_shared = Arc::downgrade(&shared);
+        cache.write().unwrap().put(5, None, shared);
+        assert!(sweep(5).is_none());
+        assert!(sweep(5).is_none());
+        assert!(sweep(6).is_none());
+        let reader = cache.read().unwrap();
+        assert!(sweep(6).is_none());
+        drop(reader);
+        let writer = cache.write().unwrap();
+        assert!(sweep(6).is_none());
+        drop(writer);
+
+        let old = sweep(7).unwrap();
+        assert!(cache.read().unwrap().get(5, 0).is_none());
+        assert!(sweep(8).is_none());
+        assert!(sweep(8).is_none());
+        assert!(tables.iter().all(|t| t.upgrade().is_some()));
+        assert!(weak_shared.upgrade().is_some());
+        drop(old);
+        assert!(weak_shared.upgrade().is_none());
+        assert!(tables[1..].iter().all(|t| t.upgrade().is_none()));
+        assert_eq!(*recording, 0);
+        drop(recording);
+        assert!(tables[0].upgrade().is_none());
+    }
+
+    #[test]
+    fn rebuild_between_sweeps_keeps_the_new_table() {
+        let cache = std::sync::RwLock::new(LiveCache::new());
+        let previous = std::sync::atomic::AtomicU64::new(0);
+        let sweep = |current| super::take_stale_tables(&cache, current, &previous);
+        cache.write().unwrap().put(5, None, Arc::new(50));
+        assert!(sweep(6).is_none());
+        let old = cache.write().unwrap().put(6, None, Arc::new(60));
+        assert_eq!(old.len(), 1);
+        assert!(sweep(7).is_none());
+        assert_eq!(cache.read().unwrap().get(6, 1).as_deref(), Some(&60));
+        assert!(sweep(7).is_some());
+        let mut kept = cache.write().unwrap();
+        kept.put(6, None, Arc::new(61));
+        assert!(kept.get(6, 1).is_none());
+        kept.put(7, None, Arc::new(70));
+        assert_eq!(kept.get(7, 1).as_deref(), Some(&70));
     }
 
     /// A record of a structure in `resource` at `gpu`, for [`MAP`](super::MAP).
