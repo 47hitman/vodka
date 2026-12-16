@@ -493,6 +493,14 @@ export const hdrSliderFields: string[] = ['hdr_peak_brightness', 'hdr_black_leve
 /** Controller settings. */
 export const dualsenseFields: string[] = ['dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics']
 
+/** Response of each controller stick (applied live). */
+export const stickFields: string[] = [
+  'left_stick_sensitivity',
+  'left_stick_curve',
+  'right_stick_sensitivity',
+  'right_stick_curve',
+]
+
 /** Screen effects and camera settings. */
 export const postfxFields: string[] = [
   'motion_blur',
@@ -587,6 +595,10 @@ export const friendlyDescriptions: Record<string, string> = {
   crowd_density: 'Fewer pedestrians can improve FPS in busy areas.',
   traffic_density: 'Fewer vehicles can improve FPS in busy areas.',
   panel_scale: 'Size of the F9 performance overlay. Smaller covers less of the HUD.',
+  left_stick_sensitivity: 'Controller only. Below 100%, a full push no longer reaches full speed.',
+  left_stick_curve: 'Controller only. Quadratic softens small movements and keeps full speed at the edge.',
+  right_stick_sensitivity: 'Controller only. Below 100%, a full push no longer reaches full speed.',
+  right_stick_curve: 'Controller only. Quadratic softens small movements and keeps full speed at the edge.',
   gamma: '',
   scaling_mode: 'Sets the render resolution when upscaling is off.',
   taa: 'Smooths jagged edges over several frames.',
@@ -629,7 +641,14 @@ export const automaticSwitchOptions: SegmentedOption[] = [
   { value: 'on', label: 'On' },
 ]
 
+const stickCurveOptions: SegmentedOption[] = [
+  { value: 'default', label: 'Linear', matches: ['default', 'linear'] },
+  { value: 'quadratic', label: 'Quadratic' },
+]
+
 export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
+  left_stick_curve: stickCurveOptions,
+  right_stick_curve: stickCurveOptions,
   display_mode: [
     { value: 'default', label: 'Borderless', matches: ['default', 'borderless'] },
     { value: 'windowed', label: 'Windowed' },
@@ -824,7 +843,9 @@ export function renderDimensions(profile: string, resolution: string, mode: stri
 }
 
 // Use the backend's discrete choices. Population steps are intentionally uneven.
-export const percentageKeys = new Set(['draw_scale', 'crowd_density', 'traffic_density', 'panel_scale'])
+export const percentageKeys = new Set([
+  'draw_scale', 'crowd_density', 'traffic_density', 'panel_scale', 'left_stick_sensitivity', 'right_stick_sensitivity',
+])
 
 export function percentageSlider(choices: string[], value: string, fallback = '100%') {
   const isDefault = value === 'default'
