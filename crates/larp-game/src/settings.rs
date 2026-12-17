@@ -63,6 +63,9 @@ pub enum Target {
     /// The levels below the title's choice every streamed texture is asked
     /// for (`larp_gpu::cardmem` `ask_texture_drop`): 0 to 2.
     TextureDetail,
+    /// The nearest streamed textures kept whole while only the card's budget is
+    /// passed (`larp_gpu::cardmem` `ask_keep_near_textures`): 0 off, 1 on.
+    KeepNearTextures,
     /// The title's first-person camera: 0 off, 1 on.
     FirstPerson,
     /// Horizontal field of view in whole degrees at 16:9. Default leaves the camera alone.
@@ -130,6 +133,7 @@ impl Target {
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
+            Target::KeepNearTextures => Some("off"),
             Target::FirstPerson => Some("off"),
             Target::FirstPersonFov => Some("game"),
             Target::ScreenEffect(_) => Some("on"),
@@ -165,6 +169,7 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::KeepNearTextures
             | Target::FirstPerson
             | Target::FirstPersonFov
             | Target::ScreenEffect(_)
@@ -735,6 +740,16 @@ pub const SETTINGS: &[Setting] = &[
         env: Some("LARP_TEXTURE_DETAIL"),
     },
     Setting {
+        key: "keep_near_textures",
+        page: Page::Picture,
+        label: "Keep nearby textures sharp",
+        about: "When video memory runs over its budget, blur only distant textures. The game may stutter more while the card is full.",
+        target: Target::KeepNearTextures,
+        choices: SWITCH,
+        when: When::Now,
+        env: Some("LARP_KEEP_NEAR_TEXTURES"),
+    },
+    Setting {
         key: "depth_of_field",
         page: Page::Picture,
         label: "Depth of field",
@@ -1109,6 +1124,16 @@ mod tests {
             }
         }
         lines
+    }
+
+    #[test]
+    fn keeping_near_textures_is_a_live_opt_in() {
+        let def = SETTINGS.iter().find(|s| s.key == "keep_near_textures").unwrap();
+        assert_eq!((def.page, def.target, def.when), (Page::Picture, Target::KeepNearTextures, When::Now));
+        assert_eq!(def.choices, SWITCH);
+        assert_eq!(def.target.layer_default(), Some("off"));
+        assert!(!def.target.in_block() && !def.at_launch() && !def.ini_only());
+        assert!(def.label.len() < 32 && lines(def.about, 74) <= 2);
     }
 
     #[test]

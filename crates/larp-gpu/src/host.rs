@@ -2449,11 +2449,72 @@ fn checked_device(
             return Err(windows::core::Error::new(DXGI_ERROR_UNSUPPORTED, "host device requires Shader Model 6.6").into());
         }
         enhanced_barriers(&device)?;
+        background_processing(&device);
         let mut arch = D3D12_FEATURE_DATA_ARCHITECTURE1::default();
         let integrated = device
             .CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1, (&raw mut arch).cast(), size_of_val(&arch) as u32)
             .is_ok() && arch.UMA.as_bool();
         Ok((device, integrated))
+    }
+}
+
+/// `LARP_D3D_BACKGROUND`: the driver's background work for this device
+/// (`ID3D12Device6::SetBackgroundProcessingMode`). Unset: the driver's
+/// default, as before. `off`: no background work (the driver's own shader
+/// recompiles and optimisation passes); `noprofile`: background work
+/// allowed, but no profiling the system starts by itself.
+///
+/// On a 6-core/12-thread CPU the world ran with every processor busy, and
+/// six "D3D Background Thread" threads took 2.4 processors on average with
+/// no pipeline being made: work that competes with the title's threads and
+/// the list translators. Opt-in, so it is measured per PC.
+fn background_mode(asked: Option<&str>) -> Option<(D3D12_BACKGROUND_PROCESSING_MODE, &'static str)> {
+    match asked.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        None | Some("") | Some("default") | Some("on") => None,
+        Some("off") | Some("0") => Some((D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK, "off")),
+        Some("noprofile") => Some((D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_PROFILING_BY_SYSTEM, "noprofile")),
+        Some(other) => {
+            tracing::warn!(value = other, "LARP_D3D_BACKGROUND: unknown (off, noprofile or default); the driver's default is kept");
+            None
+        }
+    }
+}
+
+/// Applies [`background_mode`] to the host device, once it is made.
+fn background_processing(device: &ID3D12Device) {
+    let Some((mode, name)) = background_mode(std::env::var("LARP_D3D_BACKGROUND").ok().as_deref()) else { return };
+    let Ok(device6) = device.cast::<ID3D12Device6>() else {
+        tracing::warn!("LARP_D3D_BACKGROUND: the device has no ID3D12Device6; the driver's default is kept");
+        return;
+    };
+    // SAFETY: a live device; no event and no out pointer are passed.
+    match unsafe { device6.SetBackgroundProcessingMode(mode, D3D12_MEASUREMENTS_ACTION_KEEP_ALL, None, None) } {
+        Ok(()) => tracing::info!(mode = name, "host device: the driver's background processing set (LARP_D3D_BACKGROUND)"),
+        Err(error) => tracing::warn!(%error, mode = name, "host device: the driver refused the background processing mode (LARP_D3D_BACKGROUND)"),
+    }
+}
+
+#[cfg(test)]
+mod background_mode_tests {
+    use super::*;
+
+    #[test]
+    fn unset_and_default_keep_the_driver_default() {
+        for asked in [None, Some(""), Some("default"), Some(" on ")] {
+            assert!(background_mode(asked).is_none(), "{asked:?}");
+        }
+    }
+
+    #[test]
+    fn off_and_noprofile_pick_their_modes() {
+        assert_eq!(background_mode(Some("OFF")).map(|m| m.0), Some(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK));
+        assert_eq!(background_mode(Some("0")).map(|m| m.0), Some(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_BACKGROUND_WORK));
+        assert_eq!(background_mode(Some("noprofile")).map(|m| m.0), Some(D3D12_BACKGROUND_PROCESSING_MODE_DISABLE_PROFILING_BY_SYSTEM));
+    }
+
+    #[test]
+    fn unknown_words_keep_the_driver_default() {
+        assert!(background_mode(Some("fast")).is_none());
     }
 }
 

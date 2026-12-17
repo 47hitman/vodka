@@ -344,10 +344,12 @@ pub(crate) fn on() -> bool {
 }
 
 // Tequila 94e3ef8: the first samplers can precede the first dispatch.
-// Use only the selected, available DLSS backend and replace the provisional
-// scale as soon as the title sizes its targets (including tile rounding).
+// Use only the selected, available DLSS or XeSS backend and replace the
+// provisional scale as soon as the title sizes its targets (including tile
+// rounding). XeSS needs it as much as DLSS: the title makes its samplers
+// before the XeSS context, and without a scale they keep no offset.
 fn dlss_mip_scale(selected: u64, measured: Option<f32>) -> Option<f32> {
-    (upscaler_of(selected) == DLSS)
+    matches!(upscaler_of(selected), DLSS | XESS)
         .then(|| measured.unwrap_or_else(|| f32::from_bits(selected as u32)))
         .filter(|ratio| ratio.is_finite() && *ratio > 0.0)
 }
@@ -2556,15 +2558,17 @@ mod tests {
     }
 
     #[test]
-    fn early_mip_scale_tracks_only_dlss_then_uses_the_aligned_width() {
+    fn early_mip_scale_tracks_dlss_and_xess_then_uses_the_aligned_width() {
         let selected = |backend: u32| (u64::from(backend) << super::UPSCALER_SHIFT) | u64::from(QUALITY.to_bits());
-        assert_eq!(super::dlss_mip_scale(selected(DLSS), None), Some(QUALITY));
         let measured = 848.0 / 1280.0;
-        assert_eq!(super::dlss_mip_scale(selected(DLSS), Some(measured)), Some(measured));
-        for invalid in [0.0, -1.0, f32::NAN, f32::INFINITY] {
-            assert_eq!(super::dlss_mip_scale(selected(DLSS), Some(invalid)), None);
+        for backend in [DLSS, XESS] {
+            assert_eq!(super::dlss_mip_scale(selected(backend), None), Some(QUALITY));
+            assert_eq!(super::dlss_mip_scale(selected(backend), Some(measured)), Some(measured));
+            for invalid in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+                assert_eq!(super::dlss_mip_scale(selected(backend), Some(invalid)), None);
+            }
         }
-        for backend in [OWN, FSR, XESS] {
+        for backend in [OWN, FSR] {
             assert_eq!(super::dlss_mip_scale(selected(backend), None), None);
             assert_eq!(super::dlss_mip_scale(selected(backend), Some(measured)), None);
         }

@@ -43,7 +43,7 @@
 //! line ([`line`]).
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
 use crate::hostmem::Pool;
@@ -241,7 +241,7 @@ pub(crate) fn figures() -> Option<Figures> {
 static TEXTURE_DROP: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the title's band choice is the layer's (`stream_band` placed).
-static TEXTURE_DROP_PLACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static TEXTURE_DROP_PLACED: AtomicBool = AtomicBool::new(false);
 
 /// The player's texture detail: `levels` below the title's choice.
 pub fn ask_texture_drop(levels: u32) {
@@ -259,6 +259,27 @@ const MOST_TEXTURE_DROP: u32 = 2;
 /// chooses.
 pub fn texture_drop() -> u32 {
     TEXTURE_DROP.load(Relaxed) as u32
+}
+
+/// The player's `keep_near_textures`: the card over its budget thins only
+/// the far and middle bands ([`card_floor`]).
+static KEEP_NEAR: AtomicBool = AtomicBool::new(false);
+/// It was turned on since the last step ([`Pressure::keep_near`]).
+static KEEP_NEAR_ASKED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the nearest textures keep their detail when only the card is over
+/// its budget. Refusals in the title's pool still thin them.
+pub fn ask_keep_near_textures(on: bool) {
+    if KEEP_NEAR.swap(on, Relaxed) != on {
+        KEEP_NEAR_ASKED.store(on, Relaxed);
+        tracing::info!(on, "card memory: keep near textures when only the card is over its budget");
+    }
+}
+
+/// The level the card alone asks for, with the player's choice.
+fn card_floor(card: Option<&Figures>, keep_near: bool) -> u32 {
+    let floor = card.map_or(0, Figures::pressure_floor);
+    if keep_near { floor.min(CARD_OVER_MOST) } else { floor }
 }
 
 /// The levels below the title's choice for a texture the title put in
@@ -362,6 +383,17 @@ impl Default for Pressure {
 impl Pressure {
     /// At level 0, with no lowering behind it.
     const NEW: Pressure = Pressure { level: 0, hot: 0, calm: 0, bounces: 0, since_lower: u32::MAX };
+
+    /// Gives the nearest textures back once, as the player asks for them: a
+    /// full pool would otherwise hold the level the card raised. Refusals
+    /// raise it again.
+    fn keep_near(&mut self) -> Option<u32> {
+        if self.level <= CARD_OVER_MOST {
+            return None;
+        }
+        (self.level, self.hot, self.calm) = (CARD_OVER_MOST, 0, 0);
+        Some(self.level)
+    }
 
     /// Steps by one frame's figures; the new level if it changed.
     pub(crate) fn step(&mut self, s: Sample) -> Option<u32> {
@@ -482,10 +514,11 @@ pub(crate) fn pressure_tick(frame: u64) {
     // Without a usable budget, keep the pool size and count real refusals.
     let next_budget = pressure_figures(card)
         .and_then(|f| crate::pager::elastic_tick(f.used, texture_heap_room(), f.target(), delta.budget));
-    let card_floor = card.as_ref().map_or(0, Figures::pressure_floor);
+    let card_floor = card_floor(card.as_ref(), KEEP_NEAR.load(Relaxed));
     let pool_milli = if budget == 0 { 0 } else { (u128::from(used) * 1000 / u128::from(budget)) as u64 };
     let shortage = shortage(refused, delta.space, budget, next_budget);
-    if let Some(level) = p.step(Sample { refused: shortage, pool_milli, card_floor }) {
+    let kept = if KEEP_NEAR_ASKED.swap(false, Relaxed) { p.keep_near() } else { None };
+    if let Some(level) = p.step(Sample { refused: shortage, pool_milli, card_floor }).or(kept) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
         tracing::info!(
             level,
@@ -494,7 +527,7 @@ pub(crate) fn pressure_tick(frame: u64) {
             refused,
             shortage,
             card_over = card_floor != 0,
-            card_over_budget = card_floor == MOST_PRESSURE,
+            card_over_budget = card.is_some_and(|f| f.over_budget()),
             "streaming pressure: far streamed textures thinned to level {level} of {MOST_PRESSURE} (0: as the title \
              chooses); the nearest keep their detail longest"
         );
@@ -1241,6 +1274,42 @@ mod tests {
             assert_eq!(run(&mut p, margin, LOWER_FRAMES * 3), [3, 2]);
             assert_eq!(run(&mut p, CALM, LOWER_FRAMES * 2), [1, 0]);
         }
+    }
+
+    #[test]
+    fn keeping_near_textures_caps_what_the_card_alone_thins() {
+        // #2766: 11853 MB used of a 10982 MB budget, with nothing refused.
+        let f = Figures { budget: 10982 << 20, system: 10982 << 20, used: 11853 << 20 };
+        let sample = |keep| Sample { card_floor: card_floor(Some(&f), keep), ..CALM };
+        let mut p = Pressure::default();
+        assert_eq!(run(&mut p, sample(false), 10_000), [1, 2, 3, 4]);
+        assert_eq!(adaptive_drop(p.level, 3), 2);
+
+        let mut p = Pressure::default();
+        assert_eq!(run(&mut p, sample(true), 10_000), [1, 2]);
+        assert_eq!(adaptive_drop(p.level, 3), 0);
+        // The title's own refusals still thin every band.
+        let refused = Sample { refused: 5, pool_milli: 1000, ..sample(true) };
+        assert_eq!(run(&mut p, refused, RAISE_FRAMES * 2), [3, 4]);
+
+        // Within the budget the choice changes nothing.
+        for used in [0, f.target() + 1, f.budget] {
+            let f = Figures { used, ..f };
+            assert_eq!(card_floor(Some(&f), true), card_floor(Some(&f), false));
+        }
+        assert_eq!(card_floor(None, true), 0);
+    }
+
+    #[test]
+    fn asking_to_keep_near_textures_does_not_wait_for_the_pool_to_empty() {
+        let mut p = Pressure::default();
+        run(&mut p, Sample { card_floor: MOST_PRESSURE, ..CALM }, RAISE_FRAMES * MOST_PRESSURE);
+        // A full pool holds level 4 even with the card's floor lowered.
+        let full = Sample { pool_milli: 990, ..OVER_TARGET };
+        assert!(run(&mut p, full, 10_000).is_empty());
+        assert_eq!(p.keep_near(), Some(CARD_OVER_MOST));
+        assert!(run(&mut p, full, 10_000).is_empty());
+        assert_eq!(p.keep_near(), None);
     }
 
     #[test]
